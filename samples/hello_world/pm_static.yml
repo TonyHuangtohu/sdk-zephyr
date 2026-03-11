@@ -1,0 +1,31 @@
+app:
+  address: 0x165000
+  end_address: 0x165000
+  region: flash_primary
+  size: 0x165000
+unused_rram:
+  address: 0xc000
+  end_address: 0x165000
+  region: flash_primary
+  size: 0x159000
+otp:
+  address: 0xffd500
+  end_address: 0xffd9fc
+  region: otp
+  size: 0x4fc
+sram_primary:
+  address: 0x20000000
+  end_address: 0x2002f000
+  region: sram_primary
+  size: 0x2f000
+unused_external_flash:
+  address: 0x0
+  size: 0x7ff000
+  device: MX25R64
+  region: external_flash
+external_flash:
+  address: 0x7ff000
+  size: 0x1000
+  device: MX25R64
+  region: external_flash
+  

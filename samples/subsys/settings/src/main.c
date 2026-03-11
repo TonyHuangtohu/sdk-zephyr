@@ -17,6 +17,11 @@
 #include <zephyr/fs/littlefs.h>
 #endif
 
+#include <zephyr/storage/flash_map.h>
+
+#define EXT_FLASH_PARTITION     external_flash
+#define EXT_FLASH_PARTITION_ID  FIXED_PARTITION_ID(EXT_FLASH_PARTITION)
+
 #define STORAGE_PARTITION	storage_partition
 #define STORAGE_PARTITION_ID	FIXED_PARTITION_ID(STORAGE_PARTITION)
 
@@ -534,7 +539,7 @@ void example_runtime_usage(void)
 	       source_name_val);
 }
 
-int main(void)
+int main1(void)
 {
 
 	int i;
@@ -577,4 +582,79 @@ int main(void)
 
 	printk("\n*** THE END  ***\n");
 	return 0;
+}
+
+void start_app(uint32_t pc, uint32_t sp)  {
+    __asm("           \n\
+          msr msp, r1 /* load r1 into MSP */\n\
+          bx r0       /* branch to the address at r0 */\n\
+    ");
+}
+
+int branch_to_zigbee(void) {
+  uint32_t *app_code = (uint32_t *)0xc000; // Address where the Zigbee application is located
+  uint32_t app_sp = app_code[0];
+  uint32_t app_start = app_code[1];
+  start_app(app_start, app_sp);
+  while (1) {}
+}
+
+int branch_to_matter(void) {
+  uint32_t *app_code = (uint32_t *)0x89000; // Address where the Zigbee application is located
+  uint32_t app_sp = app_code[0];
+  uint32_t app_start = app_code[1];
+  start_app(app_start, app_sp);
+  while (1) {}
+}
+
+int main(void)
+{
+	
+	int rc;
+    const struct flash_area *pfa;
+    uint8_t write_buf[16] = {0x01, 0x02, 0x03, 0x04,
+                              0x05, 0x06, 0x07, 0x08,
+                              0x09, 0x0A, 0x0B, 0x0C,
+                              0x0D, 0x0E, 0x0F, 0x10};
+    uint8_t read_buf[16] = {0};
+
+    rc = flash_area_open(EXT_FLASH_PARTITION_ID, &pfa);
+    if (rc < 0) {
+        printk("FAIL: unable to find flash area %u: %d\n",
+               EXT_FLASH_PARTITION_ID, rc);
+        return 1;
+    }
+
+    rc = flash_area_read(pfa, 0, read_buf, sizeof(read_buf));
+    if (rc < 0) {
+	    printk("FAIL: flash read error: %d\n", rc);
+	    flash_area_close(pfa);
+	    return 1;
+    }
+
+    flash_area_close(pfa);
+
+    printk("*** application loader ***\n");
+    // rc = settings_subsys_init();
+    // if (rc) {
+	//     printk("settings subsys initialization: fail (err %d)\n", rc);
+	//     return rc;
+    // }
+
+    if (read_buf[0] == 0xff || read_buf[0] == 0x55) {
+
+	    printk("\n    branch to Zigbee.     \n\n");
+	    branch_to_zigbee();
+
+    } else if(read_buf[0] == 0xaa) {
+
+	    printk("\n    branch to Matter.     \n\n");
+	    branch_to_matter();
+    }
+	else {
+	    printk("\n    no valid application.     \n\n");
+		while(1);
+	}
+
+	return 0;	
 }
