@@ -1,0 +1,5 @@
+description: nRF52840 software BR/EDR controller (virtual HCI transport)
+
+compatible: "custom,br-sw-hci"
+
+include: bt-hci.yaml

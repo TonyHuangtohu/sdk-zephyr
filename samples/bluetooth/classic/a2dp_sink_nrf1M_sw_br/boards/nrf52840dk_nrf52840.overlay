@@ -1,0 +1,59 @@
+/ {
+	aliases {
+		i2s-node0 = &i2s0;
+	};
+
+	chosen {
+		zephyr,bt-hci = &br_hci;
+	};
+
+	br_hci: br-hci {
+		compatible = "custom,br-sw-hci";
+		status = "okay";
+		bt-hci-name = "BR-SW";
+		bt-hci-bus = "virtual";
+		bt-hci-quirks = "no-auto-dle";
+	};
+};
+
+&pinctrl {
+	/* The nRF52840 DK has no default I2S pins. These are placeholders on the Arduino
+	 * header (P1.01..P1.04); adapt them to the actual codec wiring.
+	 */
+	i2s0_default: i2s0_default {
+		group1 {
+			psels = <NRF_PSEL(I2S_MCK, 1, 4)>,
+				<NRF_PSEL(I2S_SCK_S, 1, 3)>,
+				<NRF_PSEL(I2S_LRCK_S, 1, 2)>,
+				<NRF_PSEL(I2S_SDOUT, 1, 1)>;
+		};
+	};
+
+	i2s0_sleep: i2s0_sleep {
+		group1 {
+			psels = <NRF_PSEL(I2S_MCK, 1, 4)>,
+				<NRF_PSEL(I2S_SCK_S, 1, 3)>,
+				<NRF_PSEL(I2S_LRCK_S, 1, 2)>,
+				<NRF_PSEL(I2S_SDOUT, 1, 1)>;
+			low-power-enable;
+		};
+	};
+};
+
+&i2s0 {
+	status = "okay";
+	pinctrl-0 = <&i2s0_default>;
+	pinctrl-1 = <&i2s0_sleep>;
+	pinctrl-names = "default", "sleep";
+};
+
+/* i2c0 keeps its default pins from the board devicetree (P0.26 SDA, P0.27 SCL). */
+&i2c0 {
+	tlv320: tlv320@18 {
+		compatible = "i2c-device";
+		status = "okay";
+		reg = <0x18>;
+	};
+
+	clock-frequency = <100000>;
+};
