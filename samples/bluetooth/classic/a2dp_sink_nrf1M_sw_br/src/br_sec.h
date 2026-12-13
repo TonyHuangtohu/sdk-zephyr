@@ -233,9 +233,9 @@ void br_ccm_encrypt(const struct br_ccm_params *p, const uint8_t *pt, uint16_t l
 bool br_ccm_decrypt(const struct br_ccm_params *p, const uint8_t *ct, uint16_t len, uint8_t *pt);
 
 /*
- * Split decryption: everything that does not depend on the ciphertext (the B0/B1
- * CBC-MAC chain and the key stream) can be computed while the packet is still being
- * received. len is the plaintext length (<= 32).
+ * Split decryption (1-slot legacy): everything that does not depend on the ciphertext
+ * (the B0/B1 CBC-MAC chain and the key stream) can be computed while the packet is
+ * still being received. len is the plaintext length (<= 32).
  */
 struct br_ccm_pre {
 	uint32_t y[4];
@@ -246,6 +246,42 @@ void br_ccm_dec_prepare(const struct br_aes128_ctx *ctx, const struct br_ccm_par
 			struct br_ccm_pre *pre);
 bool br_ccm_dec_finish(const struct br_aes128_ctx *ctx, const struct br_ccm_pre *pre, const uint8_t *ct,
 		       uint16_t len, uint8_t *pt);
+
+/*
+ * Streaming / segmented decryption for 3-slot (DM3 121 B / DH3 183 B) and batched long
+ * payloads. Stores up to BR_CCM_STREAM_MAX_BLOCKS (12) pre-generated keystream blocks
+ * (192 B, covering up to 192 B of ciphertext in one batch without heap or stack bloat).
+ * Longer inputs (such as 367 B Part G spec vectors) are processed in <= 12-block batches.
+ */
+#define BR_CCM_STREAM_MAX_BLOCKS 12U
+
+struct br_ccm_dec_stream {
+	uint32_t y[4];
+	uint32_t s0[4];
+	uint32_t ks[BR_CCM_STREAM_MAX_BLOCKS][4];
+	uint8_t a_tmpl[16];
+	uint16_t len;
+	uint16_t off;
+	uint16_t ks_base_blk; /* 1-based counter index of ks[0], or 0 when empty */
+	uint8_t ks_count;     /* number of pre-generated blocks in ks[] (<= 12) */
+	uint8_t pkt_hdr_lsb;
+	uint8_t llid;
+	uint8_t direction;
+	bool zero_len_cont;
+	uint64_t payload_counter;
+	bool valid;
+};
+
+void br_ccm_dec_stream_init(const struct br_aes128_ctx *ctx, const struct br_ccm_params *p,
+			    uint16_t len, struct br_ccm_dec_stream *s);
+bool br_ccm_dec_stream_prep_ks(const struct br_aes128_ctx *ctx, struct br_ccm_dec_stream *s,
+			       uint16_t start_blk, uint8_t nblocks);
+bool br_ccm_dec_stream_update(const struct br_aes128_ctx *ctx, struct br_ccm_dec_stream *s,
+			      const uint8_t *ct_chunk, uint16_t chunk_len, uint8_t *pt_chunk);
+bool br_ccm_dec_stream_finish(struct br_ccm_dec_stream *s, const uint8_t rx_mic[4]);
+void br_ccm_dec_stream_invalidate(struct br_ccm_dec_stream *s);
+bool br_ccm_dec_stream_matches(const struct br_ccm_dec_stream *s, const struct br_ccm_params *p,
+			       uint16_t len);
 
 /* Same with a pre-expanded key (p->key is ignored): saves ~1.5 us per call. */
 void br_ccm_encrypt_ctx(const struct br_aes128_ctx *ctx, const struct br_ccm_params *p,

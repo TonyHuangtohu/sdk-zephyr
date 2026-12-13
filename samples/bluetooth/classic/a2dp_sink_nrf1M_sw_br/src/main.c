@@ -12,6 +12,7 @@
 
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/l2cap.h>
 #include <zephyr/bluetooth/classic/a2dp_codec_sbc.h>
 #include <zephyr/bluetooth/classic/a2dp.h>
 #include <zephyr/bluetooth/classic/sdp.h>
@@ -20,12 +21,25 @@
 #include "br_ll.h"
 #include "audio_out.h"
 #include "br_sec.h"
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+#include "br_media.h"
+#endif
+
+#if defined(CONFIG_BR_SW_3SLOT_RX_EXP)
+#define APP_SBC_MAX_BITPOOL CONFIG_BR_SW_SBC_MAX_BITPOOL
+#else
+#define APP_SBC_MAX_BITPOOL 14U
+#endif
+BUILD_ASSERT(IS_ENABLED(CONFIG_BR_SW_3SLOT_RX_EXP) || APP_SBC_MAX_BITPOOL == 14U,
+	     "Non-experimental builds must lock SBC max bitpool to 14");
+BUILD_ASSERT(IS_ENABLED(CONFIG_BR_SW_3SLOT_RX_CAPABLE) || APP_SBC_MAX_BITPOOL == 14U,
+	     "nRF52840 must lock SBC max bitpool to 14");
 
 struct bt_a2dp *default_a2dp;
 BT_A2DP_SBC_SINK_EP(sbc_sink_ep, A2DP_SBC_SAMP_FREQ_44100 | A2DP_SBC_SAMP_FREQ_48000,
 		    A2DP_SBC_CH_MODE_MONO | A2DP_SBC_CH_MODE_STEREO | A2DP_SBC_CH_MODE_JOINT,
-		    A2DP_SBC_BLK_LEN_16, A2DP_SBC_SUBBAND_8, A2DP_SBC_ALLOC_MTHD_LOUDNESS, 2U, 14U,
-		    true);
+		    A2DP_SBC_BLK_LEN_16, A2DP_SBC_SUBBAND_8, A2DP_SBC_ALLOC_MTHD_LOUDNESS, 2U,
+		    APP_SBC_MAX_BITPOOL, true);
 static struct bt_a2dp_stream sbc_stream;
 BT_A2DP_SBC_EP_CFG_DEFAULT(sbc_cfg, A2DP_SBC_SAMP_FREQ_44100);
 
@@ -34,6 +48,13 @@ BT_A2DP_SBC_EP_CFG_DEFAULT(sbc_cfg, A2DP_SBC_SAMP_FREQ_44100);
 #include "../sdp_attrs.inc"
 
 /* ---- software audio sink: counts what a codec would consume ---- */
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+struct sink_stats {
+	struct br_media_stats media;
+	int64_t t_start;
+	bool playing;
+};
+#else
 struct sink_stats {
 	uint32_t pkts, bytes, frames, lost;
 	uint16_t last_seq;
@@ -41,10 +62,22 @@ struct sink_stats {
 	int64_t t_start;
 	bool playing;
 };
+#endif
 static struct sink_stats sink;
 
 /* ---- SBC receive -> decode thread -> I2S ring ---- */
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+/* Derive callback ceiling from L2CAP RX MTU (1021 - 4 = 1017) minus 12 B AVDTP
+ * basic media header => 1005 B. Holds bitpool-32 13-frame SBC packets (1002 B).
+ */
+BUILD_ASSERT(BT_L2CAP_RX_MTU > BR_AVDTP_BASIC_MEDIA_HDR_LEN, "L2CAP RX MTU too small");
+#define PKT_MAX BR_MEDIA_SBC_CAP_FROM_MTU(BT_L2CAP_RX_MTU)
+BUILD_ASSERT(PKT_MAX == (CONFIG_BT_BUF_ACL_RX_SIZE - BT_L2CAP_HDR_SIZE - BR_AVDTP_BASIC_MEDIA_HDR_LEN),
+	     "54L15 PKT_MAX must derive from L2CAP RX MTU minus 12 B AVDTP media header");
+BUILD_ASSERT(PKT_MAX >= 1002U, "54L15 PKT_MAX must hold bitpool-32 13-frame SBC packet");
+#else
 #define PKT_MAX 1000
+#endif
 #define DECODE_THREAD_PRIORITY 9
 BUILD_ASSERT(DECODE_THREAD_PRIORITY + 1 < CONFIG_NUM_PREEMPT_PRIORITIES);
 struct pkt {
@@ -193,8 +226,14 @@ static void button_handler(uint32_t state, uint32_t changed)
 
 static void sink_reset(void)
 {
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+	br_media_reset_stream(&sink.media);
+	sink.t_start = k_uptime_get();
+	sink.playing = false;
+#else
 	memset(&sink, 0, sizeof(sink));
 	sink.t_start = k_uptime_get();
+#endif
 }
 
 void sbc_stream_configured(struct bt_a2dp_stream *stream)
@@ -223,7 +262,7 @@ void sbc_stream_started(struct bt_a2dp_stream *stream)
 {
 	printk("stream started\n");
 	sink_reset();
-	if (IS_ENABLED(CONFIG_ASSERT)) {
+	if (IS_ENABLED(CONFIG_BR_SW_DIAG)) {
 		printk("A2DPSTART t=%u ms\n", (uint32_t)sink.t_start);
 	}
 	sink.playing = true;
@@ -238,9 +277,41 @@ void sbc_stream_suspended(struct bt_a2dp_stream *stream)
 	audio_out_set_active(false);
 }
 
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+static bool sbc_pkt_enqueue(const uint8_t *data, uint16_t len, uint16_t seq_num, uint32_t ts,
+			    void *ctx)
+{
+	static struct pkt m;
+
+	ARG_UNUSED(ctx);
+	m.len = len;
+	m.seq = seq_num;
+	m.ts = ts;
+	memcpy(m.data, data, len);
+	if (k_msgq_put(&pkt_q, &m, K_NO_WAIT) != 0) {
+		if (IS_ENABLED(CONFIG_BR_SW_DIAG)) {
+			br_ll_trace_mark(BR_LL_TRACE_HOST_QDROP, 1, k_uptime_get_32());
+		}
+		pkt_drop++;
+		return false;
+	}
+	return true;
+}
+#endif
+
 void sbc_stream_recv(struct bt_a2dp_stream *stream, struct net_buf *buf, uint16_t seq_num,
 		     uint32_t ts)
 {
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+	struct br_media_ingest_out res;
+
+	ARG_UNUSED(stream);
+	br_media_ingest(&sink.media, buf->data, buf->len, seq_num, ts, PKT_MAX, sbc_pkt_enqueue,
+			NULL, &res);
+	if (IS_ENABLED(CONFIG_BR_SW_DIAG) && res.rtp_gap) {
+		br_ll_trace_mark(BR_LL_TRACE_RTP_GAP, res.rtp_gap_cnt, k_uptime_get_32());
+	}
+#else
 	static struct pkt m;
 	uint8_t nframes = buf->data[0] & 0x0f; /* SBC payload header */
 
@@ -250,7 +321,7 @@ void sbc_stream_recv(struct bt_a2dp_stream *stream, struct net_buf *buf, uint16_
 		m.ts = ts;
 		memcpy(m.data, buf->data, buf->len);
 		if (k_msgq_put(&pkt_q, &m, K_NO_WAIT) != 0) {
-			if (IS_ENABLED(CONFIG_ASSERT)) {
+			if (IS_ENABLED(CONFIG_BR_SW_DIAG)) {
 				br_ll_trace_mark(BR_LL_TRACE_HOST_QDROP, 1, k_uptime_get_32());
 			}
 			pkt_drop++;
@@ -264,12 +335,13 @@ void sbc_stream_recv(struct bt_a2dp_stream *stream, struct net_buf *buf, uint16_
 	uint16_t seq_delta = (uint16_t)(seq_num - sink.last_seq);
 	if (sink.have_seq && seq_delta != 1) {
 		sink.lost += seq_delta - 1;
-		if (IS_ENABLED(CONFIG_ASSERT) && seq_delta > 1 && seq_delta < 0x8000) {
+		if (IS_ENABLED(CONFIG_BR_SW_DIAG) && seq_delta > 1 && seq_delta < 0x8000) {
 			br_ll_trace_mark(BR_LL_TRACE_RTP_GAP, seq_delta - 1, k_uptime_get_32());
 		}
 	}
 	sink.last_seq = seq_num;
 	sink.have_seq = true;
+#endif
 }
 
 static struct bt_a2dp_stream_ops stream_ops = {
@@ -369,6 +441,11 @@ int main(void)
 	printk("54L id=%02x rev=%02x\n", *(volatile uint32_t *)0x00FFC340,
 	       *(volatile uint32_t *)0x00FFC344);
 #endif
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+	br_media_init(&sink.media);
+	printk("SBC ep: max_bitpool=%u pkt_max=%u (l2cap_mtu=%u)\n", (unsigned int)APP_SBC_MAX_BITPOOL,
+	       (unsigned int)PKT_MAX, (unsigned int)BT_L2CAP_RX_MTU);
+#endif
 	{
 		int nf = br_sec_selftest();
 
@@ -386,6 +463,9 @@ int main(void)
 	}
 
 	int chan_div = 0;
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+	int idle_stat_div = 0;
+#endif
 
 	/* Slow UART statistics must not preempt the controller, host RX or decoder. */
 	k_thread_priority_set(k_current_get(), K_PRIO_PREEMPT(DECODE_THREAD_PRIORITY + 1));
@@ -403,6 +483,23 @@ int main(void)
 		if (snapshot.playing) {
 			int64_t ms = k_uptime_get() - snapshot.t_start;
 
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+			printk("A2DP: %u pkts %u frames %u bytes lost %u over %d ms (%u kbps)\n",
+			       snapshot.media.pkts, snapshot.media.frames, snapshot.media.bytes,
+			       snapshot.media.lost, (int)ms,
+			       (uint32_t)((uint64_t)snapshot.media.bytes * 8 / (ms ? ms : 1)));
+			printk("audio: fill %u/%u underruns %u blocks %u qdrop %u oversize %u "
+			       "pcmdrop %u decerr %u dec_max %u us rate err %d ppm\n",
+			       fill, audio_out_capacity(), audio_out_underruns(),
+			       audio_out_blocks(), snapshot.media.qdrop, snapshot.media.oversize,
+			       pcm_drop, dec_err, dec_max_us, rate_err);
+			printk("SBC: bp %u-%u last %u flen %u mode %u pktmax %u/%u short %u dropmax %u\n",
+			       snapshot.media.sbc_bp_min, snapshot.media.sbc_bp_max,
+			       snapshot.media.sbc_bp_last, snapshot.media.sbc_flen_last,
+			       snapshot.media.sbc_ch_mode, snapshot.media.max_pkt_len,
+			       (unsigned int)PKT_MAX, snapshot.media.short_drop,
+			       snapshot.media.max_drop_len);
+#else
 			printk("A2DP: %u pkts %u frames %u bytes lost %u over %d ms (%u kbps)\n",
 			       snapshot.pkts, snapshot.frames, snapshot.bytes, snapshot.lost, (int)ms,
 			       (uint32_t)((uint64_t)snapshot.bytes * 8 / (ms ? ms : 1)));
@@ -411,6 +508,7 @@ int main(void)
 			       fill, audio_out_capacity(), audio_out_underruns(),
 			       audio_out_blocks(), pkt_drop, pcm_drop, dec_err, dec_max_us,
 			       rate_err);
+#endif
 			br_ll_stats();
 			if (++chan_div >= 5) {
 				chan_div = 0;
@@ -419,6 +517,12 @@ int main(void)
 		} else {
 			printk("audio idle: t=%u ms blocks=%u rate error %d ppm\n",
 			       (uint32_t)k_uptime_get(), audio_out_blocks(), rate_err);
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+			if (br_ll_is_connected() && ++idle_stat_div >= 5) {
+				idle_stat_div = 0;
+				br_ll_stats();
+			}
+#endif
 		}
 		br_ll_trace_service();
 	}

@@ -1,0 +1,49 @@
+#
+# Application Kconfig for software BR/EDR A2DP Sink.
+# Keeps platform capability, experimental 3-slot RX advertisement, and
+# link/LMP diagnostics strictly separated.
+#
+
+mainmenu "Software BR/EDR A2DP Sink"
+
+config BR_SW_3SLOT_RX_CAPABLE
+	bool
+	default y if SOC_NRF54L15_CPUAPP
+	default n
+	help
+	  Internal platform capability flag for nRF54L15 3-slot (DM3/DH3) RX
+	  buffer sizing and pipeline support. Never enabled on nRF52840.
+
+config BR_SW_3SLOT_RX_EXP
+	bool "Experimental nRF54L15 RX-only 3-slot (DM3/DH3) interoperability"
+	depends on BR_SW_3SLOT_RX_CAPABLE
+	default n
+	help
+	  Explicitly opt in to advertising 3-slot packet support (LMP Page 0
+	  byte 0 bit 0) and downlink 3-slot negotiation on nRF54L15 as an
+	  RX-only interoperability experiment. Uplink remains 1-slot.
+	  Disabled by default in normal and debug_assert builds, and
+	  unavailable on nRF52840.
+
+config BR_SW_SBC_MAX_BITPOOL
+	int "Experimental nRF54L15 SBC maximum bitpool"
+	depends on BR_SW_3SLOT_RX_EXP
+	range 14 53
+	default 14
+	help
+	  Maximum SBC bitpool advertised by the A2DP Sink endpoint on nRF54L15
+	  when CONFIG_BR_SW_3SLOT_RX_EXP=y. Defaults to 14; P3 exploration
+	  tiers are 16, 24, and 32. Unavailable when 3-slot RX experiment is
+	  disabled or on nRF52840 (which always locks bitpool max to 14).
+
+config BR_SW_DIAG
+	bool "Enable software BR link-layer and LMP diagnostics"
+	default y if ASSERT
+	default n
+	help
+	  Enable link-layer trace ring, payload quality counters, and selective
+	  LMP rate/slot tracing. Defaults to y when CONFIG_ASSERT is enabled
+	  (for example with handoff/debug_assert.conf) and can be toggled
+	  independently without affecting 3-slot advertisement.
+
+source "Kconfig.zephyr"

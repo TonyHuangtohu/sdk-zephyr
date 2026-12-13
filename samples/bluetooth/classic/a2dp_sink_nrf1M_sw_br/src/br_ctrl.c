@@ -19,6 +19,9 @@
 #include <zephyr/bluetooth/buf.h>
 #include "br_ll.h"
 #include "br_ctrl.h"
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+#include "br_lmp_slot.h"
+#endif
 
 #define DT_DRV_COMPAT custom_br_sw_hci
 
@@ -34,8 +37,13 @@
 #endif
 #define DEV_UAP 0x47u
 #define DEV_NAP 0xA1B2u
-#define HCI_ACL_MTU 27 /* DH1 body, the MIC is not part of the length field */
+#define HCI_ACL_MTU BR_ACL_TX_MAX /* DH1 uplink body, the MIC is not part of the length field */
 #define HCI_ACL_NUM 8
+
+BUILD_ASSERT(HCI_ACL_MTU == 27U);
+BUILD_ASSERT(BR_ACL_RX_MAX <= 255U);
+BUILD_ASSERT(!IS_ENABLED(CONFIG_BR_SW_3SLOT_RX_EXP) || IS_ENABLED(CONFIG_BR_SW_3SLOT_RX_CAPABLE),
+	     "CONFIG_BR_SW_3SLOT_RX_EXP requires CONFIG_BR_SW_3SLOT_RX_CAPABLE (nRF54L15)");
 
 #define OP(ogf, ocf) (((ogf) << 10) | (ocf))
 
@@ -84,12 +92,30 @@ static struct {
 	uint8_t pending_acked;
 	int64_t detach_at;
 	uint8_t detach_reason;
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+	struct br_lmp_slot_state slot;
+#endif
 } lm;
 
-/* our LMP features (page 0) */
+/* our LMP features (page 0):
+ *  - default / 52840 / non-exp 54L15: 0x1C (3-slot bit 0 cleared, 5-slot bit 1 cleared)
+ *  - explicit nRF54L15 D5 experiment (CONFIG_BR_SW_3SLOT_RX_EXP=y): 0x1D (RX-only 3-slot exp)
+ */
+#if defined(CONFIG_BR_SW_3SLOT_RX_EXP)
+BUILD_ASSERT(IS_ENABLED(CONFIG_SOC_NRF54L15_CPUAPP),
+	     "3-slot RX experiment is restricted to nRF54L15");
+#define BR_LOCAL_FEAT_BYTE0 (0x01U | 0x04U | 0x08U | 0x10U)
+BUILD_ASSERT(BR_LOCAL_FEAT_BYTE0 == 0x1DU);
+BUILD_ASSERT((BR_LOCAL_FEAT_BYTE0 & 0x02U) == 0U); /* never advertise 5-slot */
+#else
+#define BR_LOCAL_FEAT_BYTE0 (0x04U | 0x08U | 0x10U)
+BUILD_ASSERT(BR_LOCAL_FEAT_BYTE0 == 0x1CU);
+BUILD_ASSERT((BR_LOCAL_FEAT_BYTE0 & 0x03U) == 0U);
+#endif
+
 static const uint8_t local_feat_air[8] = {
 	/* byte0: encryption, slot offset, timing accuracy */
-	0x04 | 0x08 | 0x10,
+	BR_LOCAL_FEAT_BYTE0,
 	/* byte1 */ 0x00,
 	/* byte2: flow control lag? none */ 0x00,
 	/* byte3: RSSI with inquiry results, enhanced inquiry? none */ 0x40,
@@ -156,7 +182,7 @@ static void local_ext_page(uint8_t page, uint8_t out[8]);
 /* Thread-context diagnostics only; never dump pairing secrets or ACL payloads. */
 static void lmp_rate_trace(const char *direction, const uint8_t *pdu, uint8_t len)
 {
-	if (!IS_ENABLED(CONFIG_ASSERT)) {
+	if (!IS_ENABLED(CONFIG_BR_SW_DIAG)) {
 		return;
 	}
 	if (len == 0) {
@@ -307,6 +333,26 @@ static void send_disconnect_complete(uint8_t status, uint8_t reason)
 	evt_simple(BT_HCI_EVT_DISCONN_COMPLETE, &dc, sizeof(dc));
 }
 
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+static void lm_maybe_allow_3slot_rx(void)
+{
+	if (!lm.up || !br_lmp_slot_should_send_adv(&lm.slot)) {
+		return;
+	}
+	uint8_t p[2] = {(LMP_MAX_SLOT << 1) | 1, 3};
+	bool queued = lmp_tx(p, 2);
+
+	br_lmp_slot_on_adv_tx_result(&lm.slot, queued);
+	if (queued) {
+		printk("LMSLOT: TX LMP_MAX_SLOT(3) tid=1 peer_f0=0x%02x rx_max=%u tx_max=%u\n",
+		       lm.peer_feat[0], lm.slot.rx_max_slots, lm.slot.tx_max_slots);
+	} else {
+		printk("LMSLOT: TXDROP LMP_MAX_SLOT(3) retry=%u (deferred)\n",
+		       lm.slot.adv_retry_cnt);
+	}
+}
+#endif
+
 static void lm_try_complete(void)
 {
 	if (lm.complete || !lm.host_accepted || !lm.rx_setup) {
@@ -321,6 +367,10 @@ static void lm_try_complete(void)
 	lm.complete = true;
 	lm.handle = BR_ACL_HANDLE;
 	send_conn_complete(0);
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+	br_lmp_slot_on_setup_complete(&lm.slot);
+	lm_maybe_allow_3slot_rx();
+#endif
 }
 
 static void lm_link_down(uint8_t reason)
@@ -339,6 +389,9 @@ static void lm_link_down(uint8_t reason)
 	}
 	br_ll_enc_stop();
 	memset(&lm, 0, sizeof(lm));
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+	br_lmp_slot_reset(&lm.slot, IS_ENABLED(CONFIG_BR_SW_3SLOT_RX_EXP));
+#endif
 }
 
 /* ---------------------------------------------------------------------- */
@@ -397,9 +450,15 @@ static void lmp_rx(const uint8_t *p, uint8_t len)
 			memcpy(lm.peer_feat, p + 1, 8);
 			memcpy(lm.peer_ext_feat[0], p + 1, 8);
 			lm.peer_feat_valid = true;
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+			br_lmp_slot_on_peer_features(&lm.slot, lm.peer_feat[0]);
+#endif
 		}
 		memcpy(r + 1, local_feat_air, 8);
 		lmp_tx(r, 9);
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+		lm_maybe_allow_3slot_rx();
+#endif
 		break;
 	}
 	case LMP_FEATURES_RES:
@@ -411,6 +470,10 @@ static void lmp_rx(const uint8_t *p, uint8_t len)
 				lm.pending_rf = false;
 				ev_remote_features();
 			}
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+			br_lmp_slot_on_peer_features(&lm.slot, lm.peer_feat[0]);
+			lm_maybe_allow_3slot_rx();
+#endif
 		}
 		break;
 	case LMP_VERSION_RES:
@@ -454,9 +517,50 @@ static void lmp_rx(const uint8_t *p, uint8_t len)
 		lm_try_complete();
 		break;
 	case LMP_MAX_SLOT:
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+	{
+		uint8_t val = 0U;
+		enum br_lmp_slot_rx_res res = br_lmp_slot_on_max_slot(&lm.slot, p, len, &val);
+
+		if (res == BR_LMP_SLOT_OK) {
+			printk("LMSLOT: RX LMP_MAX_SLOT(%u) -> tx_max=%u rx_max=%u (uplink stays 1-slot)\n",
+			       val, lm.slot.tx_max_slots, lm.slot.rx_max_slots);
+		} else {
+			printk("LMSLOT: RX invalid LMP_MAX_SLOT len=%u val=%u (ignored)\n", len,
+			       val);
+		}
+	}
+#endif
 		break;
 	case LMP_MAX_SLOT_REQ:
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+	{
+		uint8_t req_val = 0U;
+		uint8_t err_code = 0U;
+		enum br_lmp_slot_req_action act =
+			br_lmp_slot_on_max_slot_req(&lm.slot, p, len, &req_val, &err_code);
+
+		if (act == BR_LMP_SLOT_REQ_ACCEPT) {
+			uint8_t rsp[2] = {(LMP_ACCEPTED << 1) | tid, op};
+			bool queued = lmp_tx(rsp, 2);
+
+			if (queued) {
+				br_lmp_slot_commit_req_accept(&lm.slot, req_val);
+			}
+			printk("LMSLOT: RX LMP_MAX_SLOT_REQ(%u) tid=%u -> %s rx_max=%u tx_max=%u\n",
+			       req_val, tid, queued ? "ACCEPT" : "ACCEPT_TXDROP",
+			       lm.slot.rx_max_slots, lm.slot.tx_max_slots);
+		} else {
+			uint8_t rsp[3] = {(LMP_NOT_ACCEPTED << 1) | tid, op, err_code};
+
+			(void)lmp_tx(rsp, 3);
+			printk("LMSLOT: RX LMP_MAX_SLOT_REQ(%u) len=%u tid=%u -> REJECT(0x%02x) rx_max=%u\n",
+			       req_val, len, tid, err_code, lm.slot.rx_max_slots);
+		}
+	}
+#else
 		lmp_accepted(tid, op);
+#endif
 		break;
 	case LMP_TIMING_ACC_REQ: {
 		uint8_t r[3] = {(LMP_TIMING_ACC_RES << 1) | tid, 50, 10};
@@ -491,7 +595,18 @@ static void lmp_rx(const uint8_t *p, uint8_t len)
 		br_ll_drop_link(0);
 		break;
 	case LMP_ACCEPTED:
+		break;
 	case LMP_NOT_ACCEPTED:
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+	{
+		uint8_t rej_err = 0U;
+
+		if (br_lmp_slot_on_not_accepted(&lm.slot, p, len, &rej_err)) {
+			printk("LMSLOT: RX LMP_NOT_ACCEPTED(MAX_SLOT, err=0x%02x) -> rx_max=%u\n",
+			       rej_err, lm.slot.rx_max_slots);
+		}
+	}
+#endif
 		break;
 	case LMP_ENC_KEY_SIZE_MASK_REQ: {
 		uint8_t r[3] = {(LMP_ENC_KEY_SIZE_MASK_RES << 1) | tid, 0xff, 0xff};
@@ -506,12 +621,25 @@ static void lmp_rx(const uint8_t *p, uint8_t len)
 			uint8_t page = p[2];
 			uint8_t r[12] = {(LMP_ESC4 << 1) | tid, LMP_EXT_FEATURES_RES, page, 2};
 
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+			if (page == 0) {
+				memcpy(lm.peer_feat, p + 4, 8);
+				memcpy(lm.peer_ext_feat[0], p + 4, 8);
+				lm.peer_feat_valid = true;
+				br_lmp_slot_on_peer_features(&lm.slot, lm.peer_feat[0]);
+			}
+#endif
 			if (page == 0) {
 				memcpy(r + 4, local_feat_air, 8);
 			} else if (page <= 2) {
 				local_ext_page(page, r + 4);
 			}
 			lmp_tx(r, 12);
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+			if (page == 0) {
+				lm_maybe_allow_3slot_rx();
+			}
+#endif
 		} else if (ext == LMP_EXT_FEATURES_RES && len >= 12) {
 			uint8_t page = p[2];
 
@@ -520,10 +648,22 @@ static void lmp_rx(const uint8_t *p, uint8_t len)
 				memcpy(lm.peer_ext_feat[page], p + 4, 8);
 				lm.peer_ext_valid[page] = true;
 			}
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+			if (page == 0) {
+				memcpy(lm.peer_feat, p + 4, 8);
+				lm.peer_feat_valid = true;
+				br_lmp_slot_on_peer_features(&lm.slot, lm.peer_feat[0]);
+			}
+#endif
 			if (lm.pending_ext_page == page) {
 				lm.pending_ext_page = 0xff;
 				ev_remote_ext_features(page);
 			}
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+			if (page == 0) {
+				lm_maybe_allow_3slot_rx();
+			}
+#endif
 		} else if (ext == LMP_EXT_PING_REQ) {
 			/* the answer carries a MIC (the link is encrypted): that is the point */
 			uint8_t r[2] = {(LMP_ESC4 << 1) | tid, LMP_EXT_PING_RES};
@@ -545,6 +685,9 @@ static void lmp_rx(const uint8_t *p, uint8_t len)
 static void hci_reset(void)
 {
 	memset(&lm, 0, sizeof(lm));
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+	br_lmp_slot_reset(&lm.slot, IS_ENABLED(CONFIG_BR_SW_3SLOT_RX_EXP));
+#endif
 	hc.scan_enable = 0;
 	br_ll_scan_enable(0);
 }
@@ -799,7 +942,7 @@ static void handle_acl_out(struct net_buf *buf)
 	uint8_t pb = (h >> 12) & 3;
 	const uint8_t *d = buf->data + sizeof(*hdr);
 
-	if (!lm.up || len > BR_ACL_MAX) {
+	if (!lm.up || len > BR_ACL_TX_MAX) {
 		return;
 	}
 	if (!br_ll_tx(pb == 1 ? BR_LLID_CONT : BR_LLID_START, d, len, true)) {
@@ -812,6 +955,9 @@ static void handle_ll_event(const struct br_ll_ev *ev)
 	switch (ev->type) {
 	case BR_EV_CONNECTED:
 		memset(&lm, 0, sizeof(lm));
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+		br_lmp_slot_reset(&lm.slot, IS_ENABLED(CONFIG_BR_SW_3SLOT_RX_EXP));
+#endif
 		sec_reset();
 		br_ll_enc_stop();
 		lm.up = true;
@@ -851,6 +997,11 @@ static void handle_ll_event(const struct br_ll_ev *ev)
 		if (lm.complete) {
 			evt_simple(BT_HCI_EVT_NUM_COMPLETED_PACKETS, p, 5);
 		}
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+		if (lm.slot.rx_adv_pending) {
+			lm_maybe_allow_3slot_rx();
+		}
+#endif
 		break;
 	}
 	}
@@ -893,6 +1044,11 @@ static void ctrl_main(void *a, void *b, void *c)
 		while (br_ll_get_event(&lev, 0) == 0) {
 			handle_ll_event(&lev);
 		}
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+		if (lm.up && lm.slot.rx_adv_pending) {
+			lm_maybe_allow_3slot_rx();
+		}
+#endif
 		if (lm.detach_at && k_uptime_get() > lm.detach_at) {
 			lm.detach_at = 0;
 			lm_link_down(lm.detach_reason);
@@ -920,7 +1076,11 @@ static int br_hci_open(const struct device *dev, bt_hci_recv_t recv)
 	hc.cod[1] = 0x04;
 	hc.cod[2] = 0x24;
 	if (!hc.started) {
-		if (IS_ENABLED(CONFIG_ASSERT)) {
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+		printk("br_ctrl: 54L feat0=0x%02x exp_3slot=%u\n", (unsigned int)local_feat_air[0],
+		       (unsigned int)IS_ENABLED(CONFIG_BR_SW_3SLOT_RX_EXP));
+#endif
+		if (IS_ENABLED(CONFIG_BR_SW_DIAG)) {
 			printk("LMRATE: selective ctrl-thread tracing enabled\n");
 		}
 		br_ll_init(&cfg);

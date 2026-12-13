@@ -12,7 +12,16 @@
 #define BR_LLID_START 2
 #define BR_LLID_LMP 3
 
-#define BR_ACL_MAX 27 /* DH1 */
+/* Separate uplink (TX) and downlink (RX) ACL payload body capacities (MIC excluded).
+ * Uplink stays 1-slot (DH1, 27 B) on all platforms; downlink capacity is widened to
+ * 183 B (DH3) only on 3-slot-capable nRF54L15 builds.
+ */
+#define BR_ACL_TX_MAX 27U /* DH1 */
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+#define BR_ACL_RX_MAX 183U /* DH3 */
+#else
+#define BR_ACL_RX_MAX 27U /* DH1 */
+#endif
 
 struct br_ll_cfg {
 	uint32_t lap;
@@ -39,7 +48,7 @@ struct br_ll_ev {
 	uint8_t llid;
 	uint8_t len;
 	uint8_t reason;
-	uint8_t data[BR_ACL_MAX];
+	uint8_t data[BR_ACL_RX_MAX];
 	/* BR_EV_CONNECTED */
 	uint8_t peer[6]; /* BD_ADDR, little endian as in HCI */
 	uint8_t am_addr;
@@ -71,6 +80,7 @@ uint32_t br_ll_clock(void);
 void br_ll_enc_start(const uint8_t key[16], const uint8_t iv[8], bool tx, bool rx);
 void br_ll_enc_stop(void);
 bool br_ll_enc_active(void);
+bool br_ll_is_connected(void);
 void br_ll_stats(void);
 void br_ll_chan_stats(void);
 bool br_ll_trace_mark(uint8_t reason, uint16_t count, uint32_t uptime_ms);

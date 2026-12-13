@@ -6,6 +6,8 @@
 > 结论先行：nRF52840 与 nRF54L15 均只有 BLE 射频，没有经典蓝牙控制器。本应用用 `NRF_RADIO` 的 `Nrf_1Mbit` 模式在软件里实现了 BR 基带、链路管理（LMP）和安全（SSP + AES-CCM），通过一个虚拟 HCI 接到 Zephyr 自带的经典蓝牙主机栈。Windows 电脑和 iPhone 都能搜索到它、配对、连接，并向它播放音乐。
 >
 > **2026-10-28 起接上真实音频输出；2026-11-10 至 2026-11-26 完成 nRF54L15 双平台移植与 P5/P6 稳定性收尾**：收到的 SBC 在 MCU 上软件解码，经 I2S 送给外接的 TLV320DAC3100 音频 codec，耳机里能听到声音。经过统计线程优先级降级、阻尼比例伺服、`miss>16` 防交替 `SKIP`、`max_bitpool=14` 与 52840 codec PLL `R=1` 修复后，**双平台正常版均已通过 Windows PC（48 kHz、`122 kbps`）11–16 分钟单一连续流全零错误验收**（`lost=0, underruns=0, qdrop=0, pcmdrop=0, decerr=0, late=0, micbad=0`）；iPhone（44.1 kHz）同时连接 Apple Watch 场景下在 `bitpool=12` 时也可连续播放 10 分 48 秒不中断（详见第 6、8 节）。
+>
+> **2026-11-27 至 2026-12-13 完成 nRF54L15 RX-only 三槽（DM3 / DH3）实验实现与 D1–D7 验证**：在零修改 SDK、保持双板共享同一份应用源码且 nRF52840 零污染的前提下，通过显式 Kconfig 实验开关（`CONFIG_BR_SW_3SLOT_RX_EXP=y`）在 nRF54L15 上实现了满载加密 DM3（121 B，DMA 206 B）与 DH3（183 B，DMA 202 B）分段基带/CCM 流水线接收、双向 `LMP_MAX_SLOT` 协商与按 L2CAP MTU 派生的 `1005 B` SBC 回调容量修正。板上实测证实 DM3/DH3 满载加密包均稳定交付且 `min_slack ≥ 47 µs`、`late=micbad=0`，在 iPhone 多链路共存同码率对照中显著消除了 1-slot 分片供给缺口引发的持续丢包与欠载，并在 `bitpool=24` 下完成 Windows 48 kHz（183.0 kbps）近距洁净 11.5 分钟全零错误复测与 iPhone 共存（168.1 kbps）10.6 分钟连续长播；nRF52840DK D7 共享源码已完成编译与 map 核验，实机回归待下次换线补测（详见第 9 节）。
 
 ---
 
@@ -461,5 +463,72 @@ nrfutil sdk-manager toolchain launch --toolchain-bundle-id 4f5b6ad6dd --chdir C:
 | `resp max / avg` | `529 us / 496 us` | `569 us / 535 us` |
 | 播放期 `rate err` | `[-142, +137] ppm` | `[-143, +259] ppm` |
 | 断连后 `audio idle` | `0 ~ +24 ppm` | `-30 ~ +30 ppm` |
+
+---
+
+## 9. nRF54L15 RX-only 三槽（DM3 / DH3）实验实现与 D1–D7 验证（2026-11-27 至 2026-12-13）
+
+在分支 `feat/nrf54l15-dm3-dh3`（基线提交 `c56ea224b76d6264e678e238134247df3441b145`）上，按《[nRF54L15_DM3_DH3_综合实施方案.md](./nRF54L15_DM3_DH3_综合实施方案.md)》分阶段完成 **D1–D7** 全部研发与实机探索。所有修改严格限定于本应用目录，**SDK 零改动**，两块板继续共享同一份应用源码。
+
+### 9.1 架构、模块与 Kconfig 隔离
+
+1. **三层 Kconfig 隔离（`Kconfig`）**：
+   - `CONFIG_BR_SW_3SLOT_RX_CAPABLE`：平台内部资格标志，仅在 `SOC_NRF54L15_CPUAPP` 默认启用，nRF52840 永远为 `n`。
+   - `CONFIG_BR_SW_3SLOT_RX_EXP`（默认 `n`）：显式实验开关（由 `handoff/exp_3slot.conf` 开启），仅在启用时将空口 LMP/HCI Page 0 byte 0 从 `0x1C` 置为 `0x1D` 并允许下行三槽协商；普通构建与 `handoff/debug_assert.conf` 默认保持关闭。上行 TX 始终保持 1-slot（27 B）。
+   - `CONFIG_BR_SW_SBC_MAX_BITPOOL`（依赖 `BR_SW_3SLOT_RX_EXP`，默认 `14`，范围 `14–53`）：仅用于 54L15 三槽实验构建的 SBC 最大 bitpool 配置；非实验构建与 52840 通过 `BUILD_ASSERT` 严格锁定为 `14`。
+   - `CONFIG_BR_SW_DIAG`（`ASSERT=y` 时默认 `y`，否则 `n`）：将诊断与选择性跟踪与三槽实验通告解耦。
+2. **基带、流水线 CCM、调度、LMP 与媒体容量模块**：
+   - `src/br_bb.c/.h`：支持 1 B / 2 B 负载头解析（先以 16 bit 校验上限再缩窄，避免 `256` 截断为 `0`）、DM3/DH3 整包及分段（56 码字 / 70 B / bit 922 中点）2/3 FEC、白化与 CRC16 校验。
+   - `src/br_sec.c/.h`：54L15 专用分段流式 AES-CCM 工作区（静态 12 块密钥流 `192 B` + 中点 CBC-MAC 衔接），保留全部 Core 5.4 Part G 规范向量自检（开机微基准：DM3 121 B `prep/mid/tail = 74/29/30 us`，DH3 183 B `101/57/30 us`）。
+   - `src/br_sched.c/.h` 与 `src/br_ll.c/.h`：54L15 连接态长 RX 窗（`STATLEN=MAXLEN=208 B`），头/中/尾三段 BCMATCH + 短包 `112→114` 定时兜底 + 严格“每包仅 finalize 一次 / 仅提交一次”ARQ 与 `k+3`（`+1875 µs`）应答预约；`BR_ACL_RX_MAX` 54L15 为 `183 B`、52840 仍为 `27 B`；上行 `BR_ACL_TX_MAX` 双板固定 `27 B`。
+   - `src/br_lmp_slot.c/.h` 与 `src/br_ctrl.c`：双向 `LMP_MAX_SLOT` / `LMP_MAX_SLOT_REQ` 校验、TID 保留、队列满重试与安全拒绝（不支持 5-slot）。
+   - `src/br_media.c/.h` 与 `src/main.c`：仅 54L15 按 `BT_L2CAP_RX_MTU - 12` 派生 `PKT_MAX = 1005 B`（`1021 - 4 - 12`，容纳 bitpool 32 13 帧 `1002 B`），先验 `buf->len` 再读头，新增独立 `oversize` / `short_drop` 计数与实际 SBC 帧 bitpool/帧长解析，避免“收到 RTP”掩盖未送解码。52840 维持原 `PKT_MAX = 1000`。
+3. **离线主机单元测试（`tests/` → `build_dm3/d7_host_test/`）**：
+   - 共 5 套生产代码直连单元测试（`test_br_bb`、`test_br_ccm`、`test_br_sched`、`test_br_lmp_slot`、`test_br_media`），经 `ziglang cc` 以 `-O2` 与 `UBSan` 双配置运行，**10/10 全部 PASS（4,451 项检查 0 失败）**。
+
+### 9.2 资源占用与双板构建对比（NCS v3.4.1 / 工具链 `4f5b6ad6dd`）
+
+| 构建目录（`C:\ncs\classic\build_dm3\`） | 目标与配置 | Flash (B) | RAM (B) | 关键静态符号与验证状态 |
+|---|---|---:|---:|---|
+| `base_52840` | 52840 基线（`c56ea224`） | `211,196` | `133,833` | `rxbuf=52`, `_k_fifo_buf_ev_q=936`, `_k_fifo_buf_pkt_q=6048`, `m=1008`, ISR 栈 `2112`（P6 实测 16 分钟 0 错） |
+| `d7_52840` | 52840 共享源码 D7 最终版 | `211,292` | `133,987` | 相对 `d5_52840` **+0 B / +0 B**；全部窗口/队列/`PKT_MAX=1000`/`bitpool=14` 与基线一致；**仅编译与 map 核验通过，D7 实机回归尚未验证（2026-12-13 因杜邦线不足暂缓换线）** |
+| `base_54l15` | 54L15 基线（`c56ea224`） | `215,732` | `132,082` | P6 实测 11.4 分钟 0 错 |
+| `d7_54l15_noexp` | 54L15 默认构建（`EXP=n, BP=14`） | `231,232` | `139,640` | `rxbuf=216`, `_k_fifo_buf_ev_q=4680`, `_k_fifo_buf_pkt_q=6096`, `m=1016`, ISR 栈 `2048`（相对 D5 `+876 B Flash / +88 B RAM`，仅编译核验） |
+| `d7_54l15_exp_bp16` / `bp24` / `bp32` | 54L15 release 实验档（`EXP=y, ASSERT=n`） | `231,232` | `139,640` | **均已上板实测**（`bp24` 完成双源 ≥10 分钟长播） |
+| `d7_54l15_exp_assert` | 54L15 诊断断言版（`EXP=y, BP=14, ASSERT=y`） | `296,824` | `143,840` | 相对 `d5_54l15_exp_assert` `+892 B Flash / +88 B RAM`（仅编译核验；D5 同架构 assert 版已实测通过） |
+
+### 9.3 实机验证汇总（nRF54L15 DK Rev2，`001057771714`，日志位于 `build_dm3/d5_logs`、`d6_logs`、`d7_logs`）
+
+#### (1) D6 同码率 A/B 对照（`bitpool=14`，同板、同音源、无 debug assert）
+
+| 场景与对比组 | 日志 | 时长 / 码率 | 主包型与空口分片 | `lost / underruns / qdrop / pcmdrop / decerr` | `late / micbad / min_slack` | 结论 |
+|---|---|---|---:|---|---|---|
+| Win 48k · A1 1-slot | `d6_a1_noexp_win_20261204.log` | `337.0 s` 正常段（`419.5 s` 全 RF）/ `122.98 kbps` | DH1 `255,582` 交付（`max 27`），`13.00/包` | 正常段全 `0`；`337–339 s` 偶发 1 次 I2S `blocks=89081` 停摆致后段无声（软复位恢复） | `0 / 0 / 79 us` | 正常段音频全 0 错 |
+| Win 48k · B1 3-slot | `d6_b1_exp_win_20261204.log` | `291.0 s` / `122.98 kbps` | DM3 `40,916` 交付（`max 121`），`3.01/包` | **`0 / 0 / 0 / 0 / 0`** | **`0 / 0 / DM3 51 us`** | 分片降 `4.3×`，全 0 错持平 |
+| iPhone 44.1k 共存 · A2 1-slot | `d6_a2_noexp_iphone_coex_20261204.log` | 等时长 `240.8 s`（全段 `316.8 s`）/ `110 kbps` | DH1 `172,205` 交付（`max 27`），`19.34/包` | 等时长 **`58 / 18 / 0 / 99 / 0`**（全段 `176 / 42 / 0 / 101 / 0`） | `0 / 0` | 主观明显卡顿 |
+| iPhone 44.1k 共存 · B2 3-slot | `d6_b2_exp_iphone_coex_20261204.log` | `240.5 s` / `112.98 kbps` | DH3 `19,468`（`max 183`）+ DM3 `1,262`（`max 116`），`3.19/包` | **`0 / 0 / 4(首1.1s) / 0 / 0`** | **`0 / 0 / DH3 75 us, DM3 117 us`** | 分片降 `6.1×`，消除 RTP gap 与 underrun，无卡顿 |
+
+*注：iPhone 共存场景为 Apple Watch 已连接 + Windows Dynamic Lock 开启的本地电影播放，结论严格表述为“在所测多链路共存场景下的相关性及 1-slot 分片供给缺口机制”，不将 Watch/Dynamic Lock 归因为唯一因果。iPhone 断 Watch 单连与在线音源未在 D6 单独覆盖。*
+
+#### (2) D7 `bitpool` 16 → 24 → 32 逐档摸底与候选档（`bitpool=24`）≥ 10 分钟双源长播
+
+| 轮次与场景 | 日志（`d7_logs/`） | 时长 / 实际码率 | 实际 SBC 帧 / `pktmax` | 音频指标 (`lost/und/qdrop/ov/pcmd/decerr`) | DM3 / DH3 新交付与 `min_slack`（`late/micbad`） | 备注与听感 |
+|---|---|---|---:|---|---|---|
+| bp16 摸底 · Win 48k | `d7_bp16_win_20261211.log` | `225.3 s` / `135.0 kbps` | `bp 16-16`, `flen 45`, `361/1005` | **`0 / 0 / 0 / 0 / 0 / 0`** | DM3 `31,973` (`max 121`, `51 us`), `0/0` | 全程流畅 |
+| bp16 摸底 · iPhone 共存 | `d7_bp16_iphone_20261211.log` | `223.0 s` / `123.6 kbps` | `bp 16-16`, `flen 45`, `541/1005` | `21 / 7 / 3 / 0 / 110 / 0`（均在前 `56.7 s`，后 `166 s` 全 0） | DH3 `19,345` (`max 183`, `64 us`), `0/0` | 仅开播初卡顿 |
+| bp24 摸底 · Win 48k | `d7_bp24_win_20261211.log` | `183.1 s` / `182.9 kbps` | `bp 24-24`, `flen 61`, `489/1005` | **`0 / 0 / 0 / 0 / 0 / 0`** | DM3 `34,326` (`max 121`, `51 us`), `0/0` | 全程流畅（超 1-slot 极限） |
+| bp24 摸底 · iPhone 共存 | `d7_bp24_iphone_20261211.log` | `208.3 s` / `168.0 kbps` | `bp 24-24`, `flen 61`, `733/1005` | **`0`** `/ 1 / 4 / 0 / 3 / 0`（临断开 `t=204 s` 1 次 underrun） | DH3 `23,904` (`max 183`, `75 us`), `0/0` | 全程流畅无卡顿 |
+| bp32 摸底 · Win 48k | `d7_bp32_win_20261211.log` | `163.8 s` / `230.8 kbps` | `bp 32-32`, `flen 77`, `617/1005` | `4 / 1 / 0 / 0 / 0 / 0`（`t=146.7 s`） | DM3 `44,709` (`max 121`, `51 us`), `0/0` | 临结束极轻卡顿（逼近 DM3 带宽边界） |
+| bp32 摸底 · iPhone 共存 | `d7_bp32_iphone_20261211.log` | `152.2 s` / `212.0 kbps` | `bp 32-32`, `flen 77`, `925/1005` | `0 / 2 / 2 / 0 / 0 / 0`（`t=0.7 s` 与 `56.2 s`） | DH3 `21,839` (`max 183`, `71 us`), `0/0` | 1 次极轻微卡顿 |
+| **bp24 长播 · Win 48k（12/12）** | `d7_bp24_long_win_20261212.log` | 主流 **`698.9 s`（11.6 min）** + 重连 `13.3 s` + `40.3 s` / `181.7 kbps` | `bp 24-24`, `flen 61`, `489/1005` | 主流 `224 / 5 / 0 / 0 / 0 / 0`（`t=361–481 s` 空口 `paybad` 飙至 `12.5%` 致 `195/224` 丢包；重连流恢复正常） | DM3 `140,698` (`max 121`, **`47 us`**), `0/0`；触发 1 次 `fb=1` 兜底零错 | 偶尔卡顿（空口物理层误码率突发恶化，疑似 2.4 GHz 同频干扰或链路衰落/遮挡，未用仪表定性），无 I2S 停摆 |
+| **bp24 近距复测 · Win 48k（12/13）** | `d7_bp24_long_win_clean_20261213.log` | 初连 `25.5 s` + 重连主流 **`689.8 s`（11.5 min）** / `183.0 kbps` | `bp 24-24`, `flen 61`, `489/1005` | **`0 / 0 / 0 / 0 / 0 / 0`**（`dec_max=4137 us`，`blocks` 严格递增无停摆，断连回 `audio idle` 正常） | DM3 `134,500` (`max 121`, **`51 us`**), `0/0`；整场 `paybad 3.37%`（稳态每分钟 `2.70–4.09%`），`fb=0, skip=0, evqmax=2/24` | 距电脑约 40 cm 桌面无遮挡；上电提示音正常，未专门听感监听，指标全零错误 |
+| **bp24 长播 · iPhone 共存** | `d7_bp24_long_iphone_20261212.log` | 主流 **`639.2 s`（10.6 min）** + 重连 `28.0 s` / `168.1 kbps` | `bp 24-24`, `flen 61`, `733/1005` | 主流 **`0`** `/ 2 / 4(首2.3s) / 0 / 17(前21.5s) / 0`（`t=21.5–634.9 s` 连续 **613 s 全 0 错**）；重连流全 `0` | DH3 `76,836` (`max 183`, **`72 us`**), `0/0`；空口 `paybad` 仅 `0.066%` | 仅疑似 1 次轻微卡顿，无 I2S 停摆，断开无崩 |
+
+### 9.4 已知边界与未验证项
+
+1. **RX-only 实验定位**：`CONFIG_BR_SW_3SLOT_RX_EXP=y` 仅实现下行 DM3/DH3 接收，上行仍为 1-slot，不等同于完整的 Bluetooth SIG 三槽双向合规实现；默认构建继续保持关闭。
+2. **带宽与环境边界**：Windows（Intel 适配器）当前仅发送 DM3（理论 ACL 上限 `387.2 kbps`），在 `bitpool=24`（`183 kbps`）下近距洁净复测（2026-12-13，整场 `paybad=3.37%`）已达成 **11.5 分钟单一连续流全零错误**（`lost=underruns=qdrop=oversize=pcmdrop=decerr=late=micbad=0`），但在空口物理层误码率突发恶化（如 12/12 `paybad ≥ 12.5%`，疑似 2.4 GHz 同频干扰或链路衰落/遮挡，未用仪表定性）下仍会出现 RTP 丢包；`bitpool=32`（`231 kbps`）在 DM3 路径下余量偏紧。所有 54L15 D6/D7 实测均未复现 `oversize > 0`、`late > 0` 或 `micbad > 0`（D7 全部 9 组实测均未复现 D6 A1 的 I2S `blocks` 停摆）。
+3. **尚未验证项**：**nRF52840DK（`1050284305`）D7 共享源码实机回归尚未验证**（已完成共享源码 pristine 编译与 map 零污染核验，2026-12-13 因杜邦线不足暂缓换线实测）；可选对照项（iPhone 断 Watch 单连本地/Wi-Fi 在线流媒体对照、54L15 `d7_54l15_noexp` D7 默认构建实机冒烟）尚未补测。
+
 
 

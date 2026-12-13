@@ -200,6 +200,14 @@ static void crc_init(void)
 	crc_ready = true;
 }
 
+static inline uint16_t crc16_update_bytes(uint16_t r, const uint8_t *buf, size_t nbytes)
+{
+	for (size_t i = 0; i < nbytes; i++) {
+		r = (uint16_t)((r << 8) ^ crc_tab[(r >> 8) ^ rev_tab[buf[i]]]);
+	}
+	return r;
+}
+
 uint16_t br_crc16(const uint8_t *buf, uint32_t nbits, uint8_t uap)
 {
 	uint16_t r = uap;
@@ -486,4 +494,403 @@ void br_bb_init(void)
 	wh_init();
 	crc_init();
 	fec23_init();
+}
+
+/* ---------------- DM1/DH1/DM3/DH3 payload header & segmented decode ---------------- */
+static inline void bb_ensure_init(void)
+{
+	if (!wh_ready || !crc_ready || !fec23_ready) {
+		br_bb_init();
+	}
+}
+
+uint8_t br_ptype_pl_hdr_bytes(uint8_t type)
+{
+	switch (type) {
+	case BR_DM1:
+	case BR_DH1:
+		return 1U;
+	case BR_DM3:
+	case BR_DH3:
+		return 2U;
+	default:
+		return 0U;
+	}
+}
+
+uint16_t br_ptype_max_len(uint8_t type)
+{
+	switch (type) {
+	case BR_DM1:
+		return 17U;
+	case BR_DH1:
+		return 27U;
+	case BR_DM3:
+		return 121U;
+	case BR_DH3:
+		return 183U;
+	default:
+		return 0U;
+	}
+}
+
+bool br_ptype_has_fec23(uint8_t type)
+{
+	return type == BR_DM1 || type == BR_DM3;
+}
+
+uint8_t br_ptype_slots(uint8_t type)
+{
+	switch (type) {
+	case BR_NULL:
+	case BR_POLL:
+	case BR_FHS:
+	case BR_DM1:
+	case BR_DH1:
+	case BR_AUX1:
+		return 1U;
+	case BR_DM3:
+	case BR_DH3:
+		return 3U;
+	case BR_DM5:
+	case BR_DH5:
+		return 5U;
+	default:
+		return 0U;
+	}
+}
+
+bool br_pl_calc_geom(uint8_t type, uint16_t body_len, bool encrypted, struct br_pl_geom *g)
+{
+	uint8_t hdr_bytes = br_ptype_pl_hdr_bytes(type);
+	uint16_t max_len = br_ptype_max_len(type);
+
+	if (g == NULL || hdr_bytes == 0U || body_len > max_len) {
+		return false;
+	}
+
+	uint8_t mic_bytes = encrypted ? 4U : 0U;
+	uint16_t uncoded_bytes = (uint16_t)(hdr_bytes + body_len + mic_bytes + 2U);
+	uint16_t uncoded_bits = (uint16_t)(uncoded_bytes * 8U);
+	bool fec23 = br_ptype_has_fec23(type);
+	uint16_t fec_blocks = fec23 ? (uint16_t)((uncoded_bits + 9U) / 10U) : 0U;
+	uint16_t fec_out_bytes =
+		fec23 ? (uint16_t)((fec_blocks * 10U + 7U) / 8U) : uncoded_bytes;
+	uint16_t air_pl_bits = fec23 ? (uint16_t)(fec_blocks * 15U) : uncoded_bits;
+	uint16_t dma_bits = (uint16_t)(BR_RX_PAYLOAD_BIT_OFF + air_pl_bits);
+	uint16_t dma_bytes = (uint16_t)((dma_bits + 7U) / 8U);
+
+	g->hdr_bytes = hdr_bytes;
+	g->mic_bytes = mic_bytes;
+	g->body_len = body_len;
+	g->uncoded_bytes = uncoded_bytes;
+	g->uncoded_bits = uncoded_bits;
+	g->fec_blocks = fec_blocks;
+	g->fec_out_bytes = fec_out_bytes;
+	g->air_pl_bits = air_pl_bits;
+	g->dma_bits = dma_bits;
+	g->dma_bytes = dma_bytes;
+	g->bcc_end = (uint16_t)(dma_bytes * 8U + 2U);
+	g->full_air_bits = (uint16_t)(44U + dma_bits);
+	return true;
+}
+
+enum br_pl_status br_pl_hdr_parse(uint8_t type, const uint8_t *raw, size_t raw_bytes,
+				  struct br_pl_hdr *out)
+{
+	if (raw == NULL || out == NULL) {
+		return BR_PL_ERR_BUF;
+	}
+	memset(out, 0, sizeof(*out));
+
+	uint8_t hdr_bytes = br_ptype_pl_hdr_bytes(type);
+	uint16_t max_len = br_ptype_max_len(type);
+
+	if (hdr_bytes == 0U) {
+		return BR_PL_ERR_TYPE;
+	}
+	if (raw_bytes < hdr_bytes) {
+		return BR_PL_ERR_BUF;
+	}
+
+	uint16_t len16;
+	uint8_t llid;
+	uint8_t flow;
+
+	if (hdr_bytes == 1U) {
+		uint8_t h8 = raw[0];
+
+		llid = h8 & 0x03U;
+		flow = (h8 >> 2) & 0x01U;
+		len16 = (uint16_t)((h8 >> 3) & 0x1FU);
+	} else {
+		uint16_t h16 = (uint16_t)raw[0] | ((uint16_t)raw[1] << 8);
+
+		llid = (uint8_t)(h16 & 0x03U);
+		flow = (uint8_t)((h16 >> 2) & 0x01U);
+		/* Core Vol 2 Part B 6.6.2: bits 3..12 are 10-bit LENGTH; bits 13..15 are RFU. */
+		len16 = (uint16_t)((h16 >> 3) & 0x03FFU);
+	}
+
+	out->llid = llid;
+	out->flow = flow;
+	out->hdr_bytes = hdr_bytes;
+	out->raw_len = len16;
+
+	/* Validate in 16-bit BEFORE narrowing so values like 256 never wrap to 0. */
+	if (len16 > max_len) {
+		return BR_PL_ERR_LEN;
+	}
+	if (llid == BR_BB_LLID_UNDEF || (hdr_bytes == 2U && llid == BR_BB_LLID_LMP)) {
+		return BR_PL_ERR_LLID;
+	}
+
+	out->len = (uint8_t)len16;
+	return BR_PL_OK;
+}
+
+enum br_pl_status br_pl_hdr_decode_rx(uint8_t type, const uint8_t *rxbuf, size_t rx_avail_bytes,
+				      size_t rx_buf_size, uint8_t wh_state, struct br_pl_hdr *out)
+{
+	if (rxbuf == NULL || out == NULL) {
+		return BR_PL_ERR_BUF;
+	}
+	memset(out, 0, sizeof(*out));
+	bb_ensure_init();
+
+	uint8_t hdr_bytes = br_ptype_pl_hdr_bytes(type);
+
+	if (hdr_bytes == 0U) {
+		return BR_PL_ERR_TYPE;
+	}
+
+	bool fec23 = br_ptype_has_fec23(type);
+	uint32_t hdr_air_bits = fec23 ? ((uint32_t)hdr_bytes * 15U) : ((uint32_t)hdr_bytes * 8U);
+	uint32_t end_air_bit = BR_RX_PAYLOAD_BIT_OFF + hdr_air_bits;
+	size_t need_avail = (size_t)((end_air_bit + 7U) / 8U);
+	uint32_t last_spos =
+		fec23 ? (BR_RX_PAYLOAD_BIT_OFF + ((uint32_t)hdr_bytes - 1U) * 15U)
+		      : BR_RX_PAYLOAD_BIT_OFF;
+	size_t need_buf = (size_t)(last_spos >> 3) + 4U;
+
+	if (rx_avail_bytes < need_avail || rx_buf_size < need_buf || rx_buf_size < rx_avail_bytes) {
+		return BR_PL_ERR_BUF;
+	}
+
+	/* 8-byte scratch buffer: 2 DM3 FEC blocks touch tmp[1..4] on the 2nd put24(). */
+	uint8_t tmp[8] = {0};
+
+	if (fec23) {
+		if (!br_fec23_get(tmp, rxbuf, BR_RX_PAYLOAD_BIT_OFF, hdr_bytes)) {
+			return BR_PL_ERR_FEC;
+		}
+	} else {
+		br_bits_copy(tmp, 0, rxbuf, BR_RX_PAYLOAD_BIT_OFF, (uint32_t)hdr_bytes * 8U);
+	}
+	br_whiten(tmp, 0, (uint32_t)hdr_bytes * 8U, wh_state, BR_PAYLOAD_WH_OFF);
+
+	return br_pl_hdr_parse(type, tmp, hdr_bytes, out);
+}
+
+enum br_pl_status br_pl_rx_dec_begin(struct br_pl_rx_dec *dec, uint8_t type, const uint8_t *rxbuf,
+				     size_t rx_avail_bytes, size_t rx_buf_size, uint8_t wh_state,
+				     uint8_t uap, bool encrypted)
+{
+	if (dec == NULL) {
+		return BR_PL_ERR_BUF;
+	}
+	memset(dec, 0, sizeof(*dec));
+	if (rxbuf == NULL) {
+		return BR_PL_ERR_BUF;
+	}
+
+	enum br_pl_status st =
+		br_pl_hdr_decode_rx(type, rxbuf, rx_avail_bytes, rx_buf_size, wh_state, &dec->hdr);
+
+	if (st != BR_PL_OK) {
+		return st;
+	}
+	if (!br_pl_calc_geom(type, dec->hdr.len, encrypted, &dec->geom)) {
+		return BR_PL_ERR_LEN;
+	}
+
+	dec->type = type;
+	dec->wh_state = wh_state;
+	dec->uap = uap;
+	dec->encrypted = encrypted;
+	dec->fec_ok = true;
+	dec->dec_bytes = 0U;
+	dec->fec_done = 0U;
+	dec->next_air_bit = BR_RX_PAYLOAD_BIT_OFF;
+	dec->crc_state = uap;
+	dec->crc_done = 0U;
+	return BR_PL_OK;
+}
+
+enum br_pl_status br_pl_rx_dec_step(struct br_pl_rx_dec *dec, const uint8_t *rxbuf,
+				    size_t rx_avail_bytes, size_t rx_buf_size, uint8_t *pl,
+				    size_t pl_buf_size, uint16_t target_bytes)
+{
+	if (dec == NULL || rxbuf == NULL || pl == NULL || dec->geom.uncoded_bytes == 0U) {
+		return BR_PL_ERR_BUF;
+	}
+	if (target_bytes < dec->dec_bytes || target_bytes > dec->geom.uncoded_bytes) {
+		return BR_PL_ERR_BUF;
+	}
+	if (target_bytes == dec->dec_bytes) {
+		return dec->fec_ok ? BR_PL_OK : BR_PL_ERR_FEC;
+	}
+
+	uint16_t new_bytes = (uint16_t)(target_bytes - dec->dec_bytes);
+	uint32_t new_bits = (uint32_t)new_bytes * 8U;
+	size_t wh_touch_end = (size_t)dec->dec_bytes + (size_t)(((new_bits - 1U) / 24U) * 3U) + 4U;
+
+	if (br_ptype_has_fec23(dec->type)) {
+		uint16_t target_blocks;
+
+		if (target_bytes == dec->geom.uncoded_bytes) {
+			target_blocks = dec->geom.fec_blocks;
+		} else {
+			/* 4 FEC blocks = 40 data bits = 5 bytes keeps pl output byte-aligned. */
+			if ((target_bytes % 5U) != 0U) {
+				return BR_PL_ERR_BUF;
+			}
+			target_blocks = (uint16_t)(((uint32_t)target_bytes * 8U) / 10U);
+		}
+		if (target_blocks < dec->fec_done || target_blocks > dec->geom.fec_blocks) {
+			return BR_PL_ERR_BUF;
+		}
+
+		uint16_t nblocks = (uint16_t)(target_blocks - dec->fec_done);
+		uint32_t end_air_bit = dec->next_air_bit + (uint32_t)nblocks * 15U;
+		size_t need_avail = (size_t)((end_air_bit + 7U) / 8U);
+		size_t src_touch_end =
+			nblocks ? ((size_t)((dec->next_air_bit + ((uint32_t)nblocks - 1U) * 15U) >> 3) + 4U)
+				: 0U;
+		size_t fec_touch_end =
+			nblocks ? ((size_t)dec->dec_bytes + (size_t)((((uint32_t)nblocks - 1U) * 10U) >> 3) + 4U)
+				: 0U;
+		size_t need_pl_buf = fec_touch_end > wh_touch_end ? fec_touch_end : wh_touch_end;
+
+		if (rx_avail_bytes < need_avail || rx_buf_size < src_touch_end ||
+		    rx_buf_size < rx_avail_bytes || pl_buf_size < need_pl_buf) {
+			return BR_PL_ERR_BUF;
+		}
+
+		if (nblocks > 0U) {
+			if (!br_fec23_get(pl + dec->dec_bytes, rxbuf, dec->next_air_bit, nblocks)) {
+				dec->fec_ok = false;
+			}
+			dec->fec_done = target_blocks;
+			dec->next_air_bit = end_air_bit;
+		}
+		br_whiten(pl + dec->dec_bytes, 0, new_bits, dec->wh_state,
+			  BR_PAYLOAD_WH_OFF + 8U * (uint32_t)dec->dec_bytes);
+		dec->dec_bytes = target_bytes;
+		if (dec->fec_ok && dec->geom.uncoded_bytes >= 2U) {
+			uint16_t crc_limit = (uint16_t)(dec->geom.uncoded_bytes - 2U);
+			uint16_t crc_target = target_bytes < crc_limit ? target_bytes : crc_limit;
+
+			if (crc_target > dec->crc_done) {
+				bb_ensure_init();
+				dec->crc_state = crc16_update_bytes(dec->crc_state,
+								    pl + dec->crc_done,
+								    crc_target - dec->crc_done);
+				dec->crc_done = crc_target;
+			}
+		}
+		return dec->fec_ok ? BR_PL_OK : BR_PL_ERR_FEC;
+	}
+
+	/* Uncoded payload (DH1 / DH3): arbitrary byte boundary splits. */
+	uint32_t end_air_bit = dec->next_air_bit + new_bits;
+	size_t need_avail = (size_t)((end_air_bit + 7U) / 8U);
+	uint32_t last_spos = dec->next_air_bit + ((new_bits - 1U) / 24U) * 24U;
+	size_t src_touch_end = (size_t)(last_spos >> 3) + 4U;
+
+	if (rx_avail_bytes < need_avail || rx_buf_size < src_touch_end ||
+	    rx_buf_size < rx_avail_bytes || pl_buf_size < wh_touch_end) {
+		return BR_PL_ERR_BUF;
+	}
+
+	br_bits_copy(pl + dec->dec_bytes, 0, rxbuf, dec->next_air_bit, new_bits);
+	br_whiten(pl + dec->dec_bytes, 0, new_bits, dec->wh_state,
+		  BR_PAYLOAD_WH_OFF + 8U * (uint32_t)dec->dec_bytes);
+	dec->next_air_bit = end_air_bit;
+	dec->dec_bytes = target_bytes;
+	if (dec->geom.uncoded_bytes >= 2U) {
+		uint16_t crc_limit = (uint16_t)(dec->geom.uncoded_bytes - 2U);
+		uint16_t crc_target = target_bytes < crc_limit ? target_bytes : crc_limit;
+
+		if (crc_target > dec->crc_done) {
+			bb_ensure_init();
+			dec->crc_state = crc16_update_bytes(dec->crc_state, pl + dec->crc_done,
+							    crc_target - dec->crc_done);
+			dec->crc_done = crc_target;
+		}
+	}
+	return BR_PL_OK;
+}
+
+enum br_pl_status br_pl_rx_dec_finish(struct br_pl_rx_dec *dec, const uint8_t *rxbuf,
+				      size_t rx_avail_bytes, size_t rx_buf_size, uint8_t *pl,
+				      size_t pl_buf_size, uint16_t *calc_crc_out,
+				      uint16_t *rcv_crc_out)
+{
+	if (dec == NULL || rxbuf == NULL || pl == NULL || dec->geom.uncoded_bytes < 2U ||
+	    pl_buf_size < dec->geom.uncoded_bytes) {
+		return BR_PL_ERR_BUF;
+	}
+
+	enum br_pl_status st = br_pl_rx_dec_step(dec, rxbuf, rx_avail_bytes, rx_buf_size, pl,
+						 pl_buf_size, dec->geom.uncoded_bytes);
+
+	if (st != BR_PL_OK) {
+		return st;
+	}
+	if (!dec->fec_ok) {
+		return BR_PL_ERR_FEC;
+	}
+
+	/* CRC16 covers payload header || body/ciphertext [|| MIC]; FEC tail padding is excluded.
+	 * Already accumulated incrementally across br_pl_rx_dec_step() calls.
+	 */
+	uint16_t crc_bytes = (uint16_t)(dec->geom.uncoded_bytes - 2U);
+	uint16_t calc_crc = dec->crc_state;
+	/* CRC16 is transmitted MSB-first; air bytes are LSB-first, so bit-reverse each octet. */
+	uint16_t rcv_crc = ((uint16_t)rev_tab[pl[crc_bytes]] << 8) |
+			   (uint16_t)rev_tab[pl[crc_bytes + 1U]];
+
+	if (calc_crc_out != NULL) {
+		*calc_crc_out = calc_crc;
+	}
+	if (rcv_crc_out != NULL) {
+		*rcv_crc_out = rcv_crc;
+	}
+	if (calc_crc != rcv_crc) {
+		return BR_PL_ERR_CRC;
+	}
+	return BR_PL_OK;
+}
+
+enum br_pl_status br_pl_decode_rx(uint8_t type, const uint8_t *rxbuf, size_t rx_avail_bytes,
+				  size_t rx_buf_size, uint8_t wh_state, uint8_t uap,
+				  bool encrypted, uint8_t *pl, size_t pl_buf_size,
+				  struct br_pl_hdr *hdr_out, struct br_pl_geom *geom_out)
+{
+	struct br_pl_rx_dec dec = {0};
+	enum br_pl_status st = br_pl_rx_dec_begin(&dec, type, rxbuf, rx_avail_bytes, rx_buf_size,
+						  wh_state, uap, encrypted);
+
+	if (hdr_out != NULL) {
+		*hdr_out = dec.hdr;
+	}
+	if (geom_out != NULL) {
+		*geom_out = dec.geom;
+	}
+	if (st != BR_PL_OK) {
+		return st;
+	}
+	return br_pl_rx_dec_finish(&dec, rxbuf, rx_avail_bytes, rx_buf_size, pl, pl_buf_size, NULL,
+				   NULL);
 }

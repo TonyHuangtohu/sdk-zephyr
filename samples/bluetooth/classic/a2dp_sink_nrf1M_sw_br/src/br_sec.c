@@ -4,10 +4,12 @@
  */
 #include <stdio.h>
 #include <string.h>
+#if !defined(BR_SEC_HOST_TEST)
 #include <zephyr/kernel.h>
 #include <zephyr/sys/printk.h>
 #include <psa/crypto.h>
 #include <nrfx.h>
+#endif
 
 #include "br_sec.h"
 
@@ -17,11 +19,22 @@
 /*
  * AES tables live in RAM by default (single-cycle loads, avoids flash wait
  * states: 1.25 KiB RAM).  Define BR_SEC_TABLES_IN_FLASH to keep them in flash.
+ *
+ * On nRF54L15 (CONFIG_BR_SW_3SLOT_RX_CAPABLE), GCC promotes static non-const
+ * read-only arrays to .rodata (RRAM, no DCACHE) unless placed in .data, and
+ * unrolled aes_block in RRAM incurs ~23 us ICACHE refill after WFI. Placing
+ * sbox/te0 in SRAM .data and leaf aes_block in .ramfunc keeps 52840 RAM
+ * untouched while eliminating RRAM/ICACHE stalls on 54L15.
  */
-#ifdef BR_SEC_TABLES_IN_FLASH
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE) && !defined(BR_SEC_HOST_TEST)
+#define BR_TBL static __attribute__((section(".data.br_sec_tbl"))) __aligned(4)
+#define BR_AES_HOT __ramfunc
+#elif defined(BR_SEC_TABLES_IN_FLASH)
 #define BR_TBL static const
+#define BR_AES_HOT
 #else
 #define BR_TBL static
+#define BR_AES_HOT
 #endif
 BR_TBL uint8_t sbox[256] = {
 	0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
@@ -176,7 +189,7 @@ void br_aes128_expand(struct br_aes128_ctx *ctx, const uint8_t key[16])
 
 /* in/out are four little-endian column words (byte 0 of column = lowest byte).
  * Column c of the next state takes row r from column (c + r) mod 4 (ShiftRows). */
-static void aes_block(const uint32_t *rk, const uint32_t in[4], uint32_t out[4])
+static BR_AES_HOT void aes_block(const uint32_t *rk, const uint32_t in[4], uint32_t out[4])
 {
 	uint32_t s0 = in[0] ^ rk[0], s1 = in[1] ^ rk[1], s2 = in[2] ^ rk[2], s3 = in[3] ^ rk[3];
 	uint32_t t0, t1, t2, t3;
@@ -217,7 +230,7 @@ void br_aes128_use_hw(bool on)
 #if defined(NRF_ECB)
 	aes_hw = on;
 #else
-	ARG_UNUSED(on); /* no hardware path on this SoC: always software */
+	(void)on; /* no hardware path on this SoC: always software */
 #endif
 }
 
@@ -513,6 +526,7 @@ void br_h5_split(const uint8_t h5out[16], uint8_t sres_c[4], uint8_t sres_p[4], 
 /* P-256                                                                    */
 /* ======================================================================== */
 
+#if !defined(BR_SEC_HOST_TEST)
 static bool psa_ready;
 
 static int psa_up(void)
@@ -641,6 +655,7 @@ int br_p256_dhkey(const uint8_t priv[32], const uint8_t peer_pub[64], uint8_t dh
 	memset(out, 0, 32);
 	return 0;
 }
+#endif /* !BR_SEC_HOST_TEST */
 
 /* --- public key validation: 256-bit modular arithmetic, 8 x 32 bit LE limbs --- */
 static const uint32_t P256_P[8] = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0, 0, 0, 1, 0xffffffffu};
@@ -894,6 +909,10 @@ bool br_ccm_dec_finish(const struct br_aes128_ctx *ctx, const struct br_ccm_pre 
 	unsigned int i = 0;
 	uint8_t mic[4], diff = 0;
 
+	/* Legacy 1-slot helper only stores ks[2] (<= 32 B); reject longer payloads safely. */
+	if (len > 32U) {
+		return false;
+	}
 	memcpy(y, pre->y, 16);
 	while (off < len) {
 		uint16_t n = len - off > 16 ? 16 : len - off;
@@ -918,6 +937,212 @@ bool br_ccm_dec_finish(const struct br_aes128_ctx *ctx, const struct br_ccm_pre 
 	return diff == 0;
 }
 
+void br_ccm_dec_stream_invalidate(struct br_ccm_dec_stream *s)
+{
+	if (s != NULL) {
+		memset(s, 0, sizeof(*s));
+	}
+}
+
+void br_ccm_dec_stream_init(const struct br_aes128_ctx *ctx, const struct br_ccm_params *p,
+			    uint16_t len, struct br_ccm_dec_stream *s)
+{
+	uint8_t nonce[13], b0[16], b1[16];
+	uint32_t blk[4], x[4], y[4];
+
+	if (ctx == NULL || p == NULL || s == NULL) {
+		return;
+	}
+	s->valid = false;
+	s->off = 0;
+	s->ks_base_blk = 0;
+	s->ks_count = 0;
+
+	st32(nonce, (uint32_t)p->payload_counter);
+	nonce[4] = (uint8_t)(((p->payload_counter >> 32) & 0x0f) | (p->zero_len_cont ? 0x10 : 0) |
+			     ((p->direction & 1) << 5));
+	memcpy(nonce + 5, p->iv, 8);
+
+	b0[0] = 0x49;
+	memcpy(b0 + 1, nonce, 13);
+	b0[14] = (uint8_t)(len >> 8);
+	b0[15] = (uint8_t)len;
+
+	memset(b1, 0, 16);
+	b1[0] = 0x00;
+	b1[1] = p->pkt_hdr_lsb & 0x7f;
+	b1[2] = p->llid & 0x03;
+
+	s->a_tmpl[0] = 0x01;
+	memcpy(s->a_tmpl + 1, nonce, 13);
+	s->a_tmpl[14] = 0;
+	s->a_tmpl[15] = 0;
+
+	/* B0 -> B1 -> S0 (3 AES operations) */
+	memcpy(blk, b0, 16);
+	aes_block_ctx(ctx, blk, y);
+	memcpy(blk, b1, 16);
+	xor4(x, y, blk);
+	aes_block_ctx(ctx, x, s->y);
+
+	memcpy(blk, s->a_tmpl, 16);
+	aes_block_ctx(ctx, blk, s->s0);
+
+	s->len = len;
+	s->pkt_hdr_lsb = p->pkt_hdr_lsb & 0x7f;
+	s->llid = p->llid & 0x03;
+	s->direction = p->direction & 1U;
+	s->zero_len_cont = p->zero_len_cont;
+	s->payload_counter = p->payload_counter & 0x0000007FFFFFFFFFULL;
+	s->valid = true;
+}
+
+bool br_ccm_dec_stream_prep_ks(const struct br_aes128_ctx *ctx, struct br_ccm_dec_stream *s,
+			       uint16_t start_blk, uint8_t nblocks)
+{
+	if (ctx == NULL || s == NULL || !s->valid) {
+		return false;
+	}
+	if (nblocks == 0U) {
+		s->ks_base_blk = 0;
+		s->ks_count = 0;
+		return true;
+	}
+	if (start_blk == 0U || nblocks > BR_CCM_STREAM_MAX_BLOCKS) {
+		return false;
+	}
+	if ((uint32_t)start_blk + (uint32_t)nblocks - 1U > 0xFFFFU) {
+		return false;
+	}
+
+	uint8_t a[16];
+	uint32_t blk[4];
+
+	memcpy(a, s->a_tmpl, 16);
+	for (uint8_t i = 0; i < nblocks; i++) {
+		uint16_t ctr = (uint16_t)(start_blk + i);
+
+		a[14] = (uint8_t)(ctr >> 8);
+		a[15] = (uint8_t)ctr;
+		memcpy(blk, a, 16);
+		aes_block_ctx(ctx, blk, s->ks[i]);
+	}
+	s->ks_base_blk = start_blk;
+	s->ks_count = nblocks;
+	return true;
+}
+
+bool br_ccm_dec_stream_update(const struct br_aes128_ctx *ctx, struct br_ccm_dec_stream *s,
+			      const uint8_t *ct_chunk, uint16_t chunk_len, uint8_t *pt_chunk)
+{
+	if (ctx == NULL || s == NULL || !s->valid) {
+		return false;
+	}
+	if (chunk_len == 0U) {
+		return true;
+	}
+	if (ct_chunk == NULL || pt_chunk == NULL) {
+		return false;
+	}
+	if ((uint32_t)s->off + (uint32_t)chunk_len > (uint32_t)s->len) {
+		return false;
+	}
+	/* Intermediate chunks must be 16-byte aligned so CBC-MAC blocks stay aligned. */
+	if ((s->off & 15U) != 0U) {
+		return false;
+	}
+	if ((uint32_t)s->off + (uint32_t)chunk_len < (uint32_t)s->len && (chunk_len & 15U) != 0U) {
+		return false;
+	}
+
+	uint16_t done = 0;
+
+	while (done < chunk_len) {
+		uint16_t n = (uint16_t)(chunk_len - done);
+
+		if (n > 16U) {
+			n = 16U;
+		}
+		uint16_t blk_idx = (uint16_t)((s->off >> 4) + 1U);
+		uint32_t ks_tmp[4];
+		const uint32_t *ks_ptr;
+
+		if (s->ks_count > 0U && blk_idx >= s->ks_base_blk &&
+		    (uint32_t)(blk_idx - s->ks_base_blk) < (uint32_t)s->ks_count) {
+			ks_ptr = s->ks[blk_idx - s->ks_base_blk];
+		} else {
+			uint8_t a[16];
+			uint32_t blk[4];
+
+			memcpy(a, s->a_tmpl, 16);
+			a[14] = (uint8_t)(blk_idx >> 8);
+			a[15] = (uint8_t)blk_idx;
+			memcpy(blk, a, 16);
+			aes_block_ctx(ctx, blk, ks_tmp);
+			ks_ptr = ks_tmp;
+		}
+
+		uint32_t w[4], x[4];
+
+		if (n == 16U) {
+			w[0] = ld32(ct_chunk + done) ^ ks_ptr[0];
+			w[1] = ld32(ct_chunk + done + 4U) ^ ks_ptr[1];
+			w[2] = ld32(ct_chunk + done + 8U) ^ ks_ptr[2];
+			w[3] = ld32(ct_chunk + done + 12U) ^ ks_ptr[3];
+			st32(pt_chunk + done, w[0]);
+			st32(pt_chunk + done + 4U, w[1]);
+			st32(pt_chunk + done + 8U, w[2]);
+			st32(pt_chunk + done + 12U, w[3]);
+		} else {
+			uint8_t tmp[16] = {0};
+
+			memcpy(tmp, ct_chunk + done, n);
+			memcpy(w, tmp, 16);
+			xor4(w, w, ks_ptr);
+			memcpy(tmp, w, 16);
+			memset(tmp + n, 0, 16U - n);
+			memcpy(pt_chunk + done, tmp, n);
+			memcpy(w, tmp, 16);
+		}
+		xor4(x, s->y, w);
+		aes_block_ctx(ctx, x, s->y);
+
+		done = (uint16_t)(done + n);
+		s->off = (uint16_t)(s->off + n);
+	}
+	return true;
+}
+
+bool br_ccm_dec_stream_finish(struct br_ccm_dec_stream *s, const uint8_t rx_mic[4])
+{
+	if (s == NULL || rx_mic == NULL || !s->valid || s->off != s->len) {
+		return false;
+	}
+
+	uint8_t mic[4];
+	uint8_t diff = 0;
+
+	st32(mic, s->y[0] ^ s->s0[0]);
+	for (int k = 0; k < 4; k++) {
+		diff |= mic[k] ^ rx_mic[k];
+	}
+	/* One-shot consumption: invalidate so a finished workspace cannot be reused. */
+	s->valid = false;
+	return diff == 0U;
+}
+
+bool br_ccm_dec_stream_matches(const struct br_ccm_dec_stream *s, const struct br_ccm_params *p,
+			       uint16_t len)
+{
+	if (s == NULL || p == NULL || !s->valid) {
+		return false;
+	}
+	return s->len == len && s->pkt_hdr_lsb == (p->pkt_hdr_lsb & 0x7f) &&
+	       s->llid == (p->llid & 0x03) && s->direction == (p->direction & 1U) &&
+	       s->zero_len_cont == p->zero_len_cont &&
+	       s->payload_counter == (p->payload_counter & 0x0000007FFFFFFFFFULL);
+}
+
 void br_ccm_encrypt(const struct br_ccm_params *p, const uint8_t *pt, uint16_t len, uint8_t *ct)
 {
 	struct br_aes128_ctx ctx;
@@ -937,6 +1162,7 @@ bool br_ccm_decrypt(const struct br_ccm_params *p, const uint8_t *ct, uint16_t l
 /* ======================================================================== */
 /* Self test with spec sample data (Core 5.4 Vol 2 Part G)                  */
 /* ======================================================================== */
+#if !defined(BR_SEC_HOST_TEST)
 
 struct ccm_vec {
 	uint8_t n;
@@ -1226,6 +1452,54 @@ int br_sec_selftest(void)
 			snprintf(nm, sizeof(nm), "CCM sample %u split decrypt", v->n);
 			st_check(nm, ok && (v->len == 0 || memcmp(d2, v->pt, v->len) == 0));
 		}
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+		/* Streaming CCM check across all 11 vectors (batched <= 12 blocks for 367 B) */
+		{
+			static struct br_ccm_dec_stream st_ws;
+			struct br_aes128_ctx sc;
+			uint16_t done = 0;
+			bool stream_ok = true;
+
+			br_aes128_expand(&sc, p.key);
+			br_ccm_dec_stream_init(&sc, &p, v->len, &st_ws);
+			memset(dec, 0, sizeof(dec));
+			while (done < v->len) {
+				uint16_t rem = (uint16_t)(v->len - done);
+				uint16_t batch = rem > (BR_CCM_STREAM_MAX_BLOCKS * 16U)
+							 ? (uint16_t)(BR_CCM_STREAM_MAX_BLOCKS * 16U)
+							 : rem;
+				uint8_t nblk = (uint8_t)((batch + 15U) / 16U);
+				uint16_t start_blk = (uint16_t)((done >> 4) + 1U);
+
+				if (!br_ccm_dec_stream_prep_ks(&sc, &st_ws, start_blk, nblk)) {
+					stream_ok = false;
+					break;
+				}
+				/* Split inside the batch (e.g. 64 B / 128 B midpoint) when possible */
+				if (batch > 64U) {
+					if (!br_ccm_dec_stream_update(&sc, &st_ws, v->ct + done,
+								      64U, dec + done) ||
+					    !br_ccm_dec_stream_update(&sc, &st_ws,
+								      v->ct + done + 64U,
+								      (uint16_t)(batch - 64U),
+								      dec + done + 64U)) {
+						stream_ok = false;
+						break;
+					}
+				} else {
+					if (!br_ccm_dec_stream_update(&sc, &st_ws, v->ct + done,
+								      batch, dec + done)) {
+						stream_ok = false;
+						break;
+					}
+				}
+				done = (uint16_t)(done + batch);
+			}
+			ok = stream_ok && br_ccm_dec_stream_finish(&st_ws, v->ct + v->len);
+			snprintf(nm, sizeof(nm), "CCM sample %u stream decrypt", v->n);
+			st_check(nm, ok && (v->len == 0 || memcmp(dec, v->pt, v->len) == 0));
+		}
+#endif
 		memcpy(buf, v->ct, v->len + 4u);
 		buf[v->len + 3u] ^= 0x01; /* corrupt MIC */
 		snprintf(nm, sizeof(nm), "CCM sample %u bad MIC rejected", v->n);
@@ -1285,8 +1559,69 @@ int br_sec_selftest(void)
 		t1 = k_cycle_get_32();
 		printk("br_sec: timing CCM 17 B (ctx): %u us\n",
 		       (uint32_t)(((uint64_t)(t1 - t0) * 1000000ull / hz) / 20));
+#if defined(CONFIG_BR_SW_3SLOT_RX_CAPABLE)
+		/* D4 on-board stage microbenchmark: prepare / midpoint MAC / tail MAC
+		 * Reuses pt[339] & ct[343] from the timing block above to avoid extra .bss.
+		 */
+		{
+			static struct br_ccm_dec_stream bench_ws;
+			uint32_t tp = 0, tm = 0, tt = 0;
+
+			/* DM3 121 B: prep 3+8=11 AES, mid 64 B (4 MAC), tail 57 B (4 MAC) */
+			br_ccm_encrypt_ctx(&ctx, &p, pt, 121U, ct);
+			for (int i = 0; i < 20; i++) {
+				t0 = k_cycle_get_32();
+				br_ccm_dec_stream_init(&ctx, &p, 121U, &bench_ws);
+				(void)br_ccm_dec_stream_prep_ks(&ctx, &bench_ws, 1U, 8U);
+				t1 = k_cycle_get_32();
+				tp += t1 - t0;
+				t0 = k_cycle_get_32();
+				(void)br_ccm_dec_stream_update(&ctx, &bench_ws, ct, 64U, pt);
+				t1 = k_cycle_get_32();
+				tm += t1 - t0;
+				t0 = k_cycle_get_32();
+				(void)br_ccm_dec_stream_update(&ctx, &bench_ws, ct + 64U, 57U,
+							       pt + 64U);
+				(void)br_ccm_dec_stream_finish(&bench_ws, ct + 121U);
+				t1 = k_cycle_get_32();
+				tt += t1 - t0;
+			}
+			printk("br_sec: timing DM3 121B stream prep/mid/tail: %u/%u/%u us\n",
+			       (uint32_t)(((uint64_t)tp * 1000000ull / hz) / 20),
+			       (uint32_t)(((uint64_t)tm * 1000000ull / hz) / 20),
+			       (uint32_t)(((uint64_t)tt * 1000000ull / hz) / 20));
+
+			/* DH3 183 B: prep 3+12=15 AES, mid 128 B (8 MAC), tail 55 B (4 MAC) */
+			tp = 0;
+			tm = 0;
+			tt = 0;
+			br_ccm_encrypt_ctx(&ctx, &p, pt, 183U, ct);
+			for (int i = 0; i < 20; i++) {
+				t0 = k_cycle_get_32();
+				br_ccm_dec_stream_init(&ctx, &p, 183U, &bench_ws);
+				(void)br_ccm_dec_stream_prep_ks(&ctx, &bench_ws, 1U, 12U);
+				t1 = k_cycle_get_32();
+				tp += t1 - t0;
+				t0 = k_cycle_get_32();
+				(void)br_ccm_dec_stream_update(&ctx, &bench_ws, ct, 128U, pt);
+				t1 = k_cycle_get_32();
+				tm += t1 - t0;
+				t0 = k_cycle_get_32();
+				(void)br_ccm_dec_stream_update(&ctx, &bench_ws, ct + 128U, 55U,
+							       pt + 128U);
+				(void)br_ccm_dec_stream_finish(&bench_ws, ct + 183U);
+				t1 = k_cycle_get_32();
+				tt += t1 - t0;
+			}
+			printk("br_sec: timing DH3 183B stream prep/mid/tail: %u/%u/%u us\n",
+			       (uint32_t)(((uint64_t)tp * 1000000ull / hz) / 20),
+			       (uint32_t)(((uint64_t)tm * 1000000ull / hz) / 20),
+			       (uint32_t)(((uint64_t)tt * 1000000ull / hz) / 20));
+		}
+#endif
 	}
 
 	printk("br_sec: selftest done, %d failure(s)\n", st_fails);
 	return st_fails;
 }
+#endif /* !BR_SEC_HOST_TEST */
