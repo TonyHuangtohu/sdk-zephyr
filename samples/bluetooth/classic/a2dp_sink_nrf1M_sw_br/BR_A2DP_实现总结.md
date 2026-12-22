@@ -7,7 +7,7 @@
 >
 > **2026-10-28 起接上真实音频输出；2026-11-10 至 2026-11-26 完成 nRF54L15 双平台移植与 P5/P6 稳定性收尾**：收到的 SBC 在 MCU 上软件解码，经 I2S 送给外接的 TLV320DAC3100 音频 codec，耳机里能听到声音。经过统计线程优先级降级、阻尼比例伺服、`miss>16` 防交替 `SKIP`、`max_bitpool=14` 与 52840 codec PLL `R=1` 修复后，**双平台正常版均已通过 Windows PC（48 kHz、`122 kbps`）11–16 分钟单一连续流全零错误验收**（`lost=0, underruns=0, qdrop=0, pcmdrop=0, decerr=0, late=0, micbad=0`）；iPhone（44.1 kHz）同时连接 Apple Watch 场景下在 `bitpool=12` 时也可连续播放 10 分 48 秒不中断（详见第 6、8 节）。
 >
-> **2026-11-27 至 2026-12-13 完成 nRF54L15 RX-only 三槽（DM3 / DH3）实验实现与 D1–D7 验证**：在零修改 SDK、保持双板共享同一份应用源码且 nRF52840 零污染的前提下，通过显式 Kconfig 实验开关（`CONFIG_BR_SW_3SLOT_RX_EXP=y`）在 nRF54L15 上实现了满载加密 DM3（121 B，DMA 206 B）与 DH3（183 B，DMA 202 B）分段基带/CCM 流水线接收、双向 `LMP_MAX_SLOT` 协商与按 L2CAP MTU 派生的 `1005 B` SBC 回调容量修正。板上实测证实 DM3/DH3 满载加密包均稳定交付且 `min_slack ≥ 47 µs`、`late=micbad=0`，在 iPhone 多链路共存同码率对照中显著消除了 1-slot 分片供给缺口引发的持续丢包与欠载，并在 `bitpool=24` 下完成 Windows 48 kHz（183.0 kbps）近距洁净 11.5 分钟全零错误复测与 iPhone 共存（168.1 kbps）10.6 分钟连续长播；nRF52840DK D7 共享源码已完成编译与 map 核验，实机回归待下次换线补测（详见第 9 节）。
+> **2026-11-27 至 2026-12-22 完成 nRF54L15 RX-only 三槽（DM3 / DH3）实验实现与 D1–D7 全量验证**：在零修改 SDK、保持双板共享同一份应用源码且 nRF52840 零污染的前提下，通过显式 Kconfig 实验开关（`CONFIG_BR_SW_3SLOT_RX_EXP=y`）在 nRF54L15 上实现了满载加密 DM3（121 B，DMA 206 B）与 DH3（183 B，DMA 202 B）分段基带/CCM 流水线接收、双向 `LMP_MAX_SLOT` 协商与按 L2CAP MTU 派生的 `1005 B` SBC 回调容量修正。板上实测证实 DM3/DH3 满载加密包均稳定交付且 `min_slack ≥ 47 µs`、`late=micbad=0`，在 iPhone 多链路共存同码率对照中显著消除了 1-slot 分片供给缺口引发的持续丢包与欠载，并在 `bitpool=24` 下完成 Windows 48 kHz（183.0 kbps）近距洁净 11.5 分钟全零错误复测与 iPhone 共存（168.1 kbps）10.6 分钟连续长播；nRF52840DK 共享源码 `d7_52840` 亦已完成编译零污染核验及 10.9 分钟 Windows 48 kHz（`bitpool=14`）单槽 DH1 实机回归（详见第 9 节）。
 
 ---
 
@@ -466,7 +466,7 @@ nrfutil sdk-manager toolchain launch --toolchain-bundle-id 4f5b6ad6dd --chdir C:
 
 ---
 
-## 9. nRF54L15 RX-only 三槽（DM3 / DH3）实验实现与 D1–D7 验证（2026-11-27 至 2026-12-13）
+## 9. nRF54L15 RX-only 三槽（DM3 / DH3）实验实现与 D1–D7 验证（2026-11-27 至 2026-12-22）
 
 在分支 `feat/nrf54l15-dm3-dh3`（基线提交 `c56ea224b76d6264e678e238134247df3441b145`）上，按《[nRF54L15_DM3_DH3_综合实施方案.md](./nRF54L15_DM3_DH3_综合实施方案.md)》分阶段完成 **D1–D7** 全部研发与实机探索。所有修改严格限定于本应用目录，**SDK 零改动**，两块板继续共享同一份应用源码。
 
@@ -491,7 +491,7 @@ nrfutil sdk-manager toolchain launch --toolchain-bundle-id 4f5b6ad6dd --chdir C:
 | 构建目录（`C:\ncs\classic\build_dm3\`） | 目标与配置 | Flash (B) | RAM (B) | 关键静态符号与验证状态 |
 |---|---|---:|---:|---|
 | `base_52840` | 52840 基线（`c56ea224`） | `211,196` | `133,833` | `rxbuf=52`, `_k_fifo_buf_ev_q=936`, `_k_fifo_buf_pkt_q=6048`, `m=1008`, ISR 栈 `2112`（P6 实测 16 分钟 0 错） |
-| `d7_52840` | 52840 共享源码 D7 最终版 | `211,292` | `133,987` | 相对 `d5_52840` **+0 B / +0 B**；全部窗口/队列/`PKT_MAX=1000`/`bitpool=14` 与基线一致；**仅编译与 map 核验通过，D7 实机回归尚未验证（2026-12-13 因杜邦线不足暂缓换线）** |
+| `d7_52840` | 52840 共享源码 D7 最终版 | `211,292` | `133,987` | 相对 `d5_52840` **+0 B / +0 B**；全部窗口/队列/`PKT_MAX=1000`/`bitpool=14` 与基线一致；**已上板实测回归通过（2026-12-22，10.9 min 单槽 DH1，详见 9.3(3)）** |
 | `base_54l15` | 54L15 基线（`c56ea224`） | `215,732` | `132,082` | P6 实测 11.4 分钟 0 错 |
 | `d7_54l15_noexp` | 54L15 默认构建（`EXP=n, BP=14`） | `231,232` | `139,640` | `rxbuf=216`, `_k_fifo_buf_ev_q=4680`, `_k_fifo_buf_pkt_q=6096`, `m=1016`, ISR 栈 `2048`（相对 D5 `+876 B Flash / +88 B RAM`，仅编译核验） |
 | `d7_54l15_exp_bp16` / `bp24` / `bp32` | 54L15 release 实验档（`EXP=y, ASSERT=n`） | `231,232` | `139,640` | **均已上板实测**（`bp24` 完成双源 ≥10 分钟长播） |
@@ -524,11 +524,19 @@ nrfutil sdk-manager toolchain launch --toolchain-bundle-id 4f5b6ad6dd --chdir C:
 | **bp24 近距复测 · Win 48k（12/13）** | `d7_bp24_long_win_clean_20261213.log` | 初连 `25.5 s` + 重连主流 **`689.8 s`（11.5 min）** / `183.0 kbps` | `bp 24-24`, `flen 61`, `489/1005` | **`0 / 0 / 0 / 0 / 0 / 0`**（`dec_max=4137 us`，`blocks` 严格递增无停摆，断连回 `audio idle` 正常） | DM3 `134,500` (`max 121`, **`51 us`**), `0/0`；整场 `paybad 3.37%`（稳态每分钟 `2.70–4.09%`），`fb=0, skip=0, evqmax=2/24` | 距电脑约 40 cm 桌面无遮挡；上电提示音正常，未专门听感监听，指标全零错误 |
 | **bp24 长播 · iPhone 共存** | `d7_bp24_long_iphone_20261212.log` | 主流 **`639.2 s`（10.6 min）** + 重连 `28.0 s` / `168.1 kbps` | `bp 24-24`, `flen 61`, `733/1005` | 主流 **`0`** `/ 2 / 4(首2.3s) / 0 / 17(前21.5s) / 0`（`t=21.5–634.9 s` 连续 **613 s 全 0 错**）；重连流全 `0` | DH3 `76,836` (`max 183`, **`72 us`**), `0/0`；空口 `paybad` 仅 `0.066%` | 仅疑似 1 次轻微卡顿，无 I2S 停摆，断开无崩 |
 
+#### (3) D7 nRF52840DK（`1050284305`）共享源码实机回归（`d7_52840`，2026-12-22）
+
+使用与 54L15 完全同一份应用源码构建的 `d7_52840`（`nrf52840dk/nrf52840`，无 debug assert，日志 `d7_logs/d7_52840_win_20261222.log`），经 `--dev-id 1050284305 --erase-mode ranges` 定向烧录后实测 Windows 48 kHz（`sbc 11 15 bitpool 2-14`）：
+
+- **开机自检与硬件隔离**：`SECSELFTEST failures=0`（`CCM 339 B = 477 us / 17 B = 71 us`），`TIMER4 16 MHz / prescaler 4`，`BD_ADDR A1:B2:47:3A:2B:1C`，短线接 TLV320DAC3100 上电双声提示音正常、耳机听感清晰、BTN 音量调节正常；全程**无任何三槽 LMP 协商**，`LLTYPES null=192 poll=49 dm1=113 dh1=401272 other=0`（纯单槽 DH1/DM1，零三槽污染）。
+- **播放与链路层指标**：单一连续流 **`653.30 s`（10.89 min）**，`30,570 pkts` / `244,560 frames` / `10.03 MB` / `122.79 kbps`；**`late=0, micbad=0, qdrop=0, decerr=0`**，`resp max=567 / avg=531 us`（与 P6 基线 `569 / 535 us` 持平），`dec_max=7690 us`，`blocks` 严格单调递增（`16,567 → 146,966`，无 I2S 停摆），整场 `paybad=2,315/401,626`（`0.58%`）；断连流程顺畅回归 `audio idle`（无崩溃）。
+- **如实记录的单次波动**：`t=81.5–83.6 s` 期间出现 1 次主机侧瞬时停发（2 秒内 `bad` 增 `0`、`paybad` 仅增 `7`、`late=0`，但 `miss` 突增 `959`），产生 `lost=51 / underruns=1 / pcmdrop=27`；此后 **`t=87.68–653.30 s` 连续 `565.62 s`（9.43 min）全零新增错误**，未影响 52840 原行为零回归结论。
+
 ### 9.4 已知边界与未验证项
 
 1. **RX-only 实验定位**：`CONFIG_BR_SW_3SLOT_RX_EXP=y` 仅实现下行 DM3/DH3 接收，上行仍为 1-slot，不等同于完整的 Bluetooth SIG 三槽双向合规实现；默认构建继续保持关闭。
 2. **带宽与环境边界**：Windows（Intel 适配器）当前仅发送 DM3（理论 ACL 上限 `387.2 kbps`），在 `bitpool=24`（`183 kbps`）下近距洁净复测（2026-12-13，整场 `paybad=3.37%`）已达成 **11.5 分钟单一连续流全零错误**（`lost=underruns=qdrop=oversize=pcmdrop=decerr=late=micbad=0`），但在空口物理层误码率突发恶化（如 12/12 `paybad ≥ 12.5%`，疑似 2.4 GHz 同频干扰或链路衰落/遮挡，未用仪表定性）下仍会出现 RTP 丢包；`bitpool=32`（`231 kbps`）在 DM3 路径下余量偏紧。所有 54L15 D6/D7 实测均未复现 `oversize > 0`、`late > 0` 或 `micbad > 0`（D7 全部 9 组实测均未复现 D6 A1 的 I2S `blocks` 停摆）。
-3. **尚未验证项**：**nRF52840DK（`1050284305`）D7 共享源码实机回归尚未验证**（已完成共享源码 pristine 编译与 map 零污染核验，2026-12-13 因杜邦线不足暂缓换线实测）；可选对照项（iPhone 断 Watch 单连本地/Wi-Fi 在线流媒体对照、54L15 `d7_54l15_noexp` D7 默认构建实机冒烟）尚未补测。
+3. **尚未验证项（均属可选 P1 对照）**：iPhone 断 Apple Watch 单连（本地）与 Wi-Fi 在线流媒体对照、54L15 `d7_54l15_noexp` D7 默认构建实机冒烟尚未补测（`d7_54l15_noexp` 已完成 pristine 编译与 map 核验；同架构 D6 A1 `noexp` 此前已实测通过）。
 
 
 
