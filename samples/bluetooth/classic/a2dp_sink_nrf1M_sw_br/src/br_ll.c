@@ -714,7 +714,8 @@ static uint32_t build_pkt(uint8_t *out, size_t out_cap, const uint8_t *sw, uint8
 			  uint8_t flow, uint8_t arqn, uint8_t seqn, const uint8_t *pl,
 			  uint32_t pl_bytes, bool fec23, uint8_t uap, uint8_t wh)
 {
-	uint8_t hb[4] = {0};
+	/* 8 B provides tail guard for br_bits_put()/ld32()/st32() at bit pos 17. */
+	uint8_t hb[8] = {0};
 	uint8_t tmp[40] = {0};
 	uint32_t pos = 0, hp = 0;
 
@@ -767,7 +768,7 @@ struct hdr {
 
 static bool hdr_decode(const uint8_t *rx, uint8_t wh, uint8_t uap, struct hdr *h)
 {
-	uint8_t hb[4] = {0};
+	uint8_t hb[8] = {0};
 	uint32_t v = br_fec13_get(rx, 28, 18), p = 0;
 
 	br_bits_put(hb, &p, v, 18);
@@ -2242,7 +2243,8 @@ static void conn_rx_handle_bcc(bool phyend_pending)
 #else /* !CONFIG_BR_SW_3SLOT_RX_CAPABLE (nRF52840 original 48 B 1-slot path) */
 
 /* Decode the payload of a DM1/DH1 packet. Returns true when the CRC (and the MIC
- * when encryption is on) is valid. On success *llid/*len/pl describe the body. */
+ * when encryption is on) is valid. On success *llid, *len, and pl describe the body.
+ */
 static bool rx_payload(const struct hdr *h, uint32_t clk, uint8_t *pl, uint8_t *llid, uint8_t *len)
 {
 	uint8_t *tmp = br_ll_rx_ws.fec_tmp;

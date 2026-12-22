@@ -388,7 +388,8 @@ uint32_t br_fec13_get(const uint8_t *src, uint32_t spos, unsigned int nbits)
 uint32_t br_build_fhs(uint8_t *out, const struct br_fhs *f, uint32_t ac_lap,
 		      uint8_t hec_uap, uint8_t wh, uint8_t am_addr)
 {
-	uint8_t hdr[3] = {0};
+	/* 8 B provides tail guard for put24()/ld32()/st32() at bit pos 17 (bytes 2..5). */
+	uint8_t hdr[8] = {0};
 	uint8_t pl[24] = {0};
 	uint32_t pos = 0, p = 0, hp = 0;
 	uint64_t sw = br_syncword(ac_lap);

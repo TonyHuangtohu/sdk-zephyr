@@ -1027,11 +1027,11 @@ static void ctrl_main(void *a, void *b, void *c)
 		struct net_buf *buf;
 
 		while ((buf = k_fifo_get(&host_fifo, K_NO_WAIT)) != NULL) {
-			switch (bt_buf_get_type(buf)) {
-			case BT_BUF_CMD:
+			switch (net_buf_pull_u8(buf)) {
+			case BT_HCI_H4_CMD:
 				handle_cmd(buf);
 				break;
-			case BT_BUF_ACL_OUT:
+			case BT_HCI_H4_ACL:
 				handle_acl_out(buf);
 				break;
 			default:
