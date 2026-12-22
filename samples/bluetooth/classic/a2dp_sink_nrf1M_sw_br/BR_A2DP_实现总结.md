@@ -94,21 +94,35 @@
 
 ### 构建与烧录
 
-统一使用 sysbuild 布局（NCS v3.4.1 / 工具链 `4f5b6ad6dd`），两块板分别构建到独立目录 `build`（52840）与 `build_nrf54l15`（54L15）：
+统一使用 sysbuild 布局（NCS v3.4.1 / 工具链 `4f5b6ad6dd`），不同目标与配置使用独立构建目录（默认构建两块板均关闭三槽实验位、锁定 `max_bitpool=14`，对应 48 kHz ~123 kbps / 44.1 kHz ~113 kbps）：
 
 ```powershell
-# nRF52840 DK 构建与烧录
+# nRF52840 DK 默认构建与烧录（1-slot，bitpool=14）
 nrfutil sdk-manager toolchain launch --toolchain-bundle-id 4f5b6ad6dd --chdir C:\ncs\classic -- `
   west build -p always -b nrf52840dk/nrf52840 -d zephyr\samples\bluetooth\classic\a2dp_sink_nrf1M_sw_br\build zephyr\samples\bluetooth\classic\a2dp_sink_nrf1M_sw_br
 nrfutil sdk-manager toolchain launch --toolchain-bundle-id 4f5b6ad6dd --chdir C:\ncs\classic -- `
   west flash --no-rebuild -d zephyr\samples\bluetooth\classic\a2dp_sink_nrf1M_sw_br\build --dev-id <52840 序列号> --erase-mode ranges
 
-# nRF54L15 DK 构建与烧录
+# nRF54L15 DK 默认构建与烧录（1-slot，EXP=n，bitpool=14）
 nrfutil sdk-manager toolchain launch --toolchain-bundle-id 4f5b6ad6dd --chdir C:\ncs\classic -- `
   west build -p always -b nrf54l15dk/nrf54l15/cpuapp -d zephyr\samples\bluetooth\classic\a2dp_sink_nrf1M_sw_br\build_nrf54l15 zephyr\samples\bluetooth\classic\a2dp_sink_nrf1M_sw_br
 nrfutil sdk-manager toolchain launch --toolchain-bundle-id 4f5b6ad6dd --chdir C:\ncs\classic -- `
   west flash --no-rebuild -d zephyr\samples\bluetooth\classic\a2dp_sink_nrf1M_sw_br\build_nrf54l15 --dev-id <54L15 序列号> --erase-mode ranges
+
+# nRF54L15 DK 三槽（DM3/DH3）RX-only 实验构建（推荐稳定档 bitpool=24：48 kHz 183 kbps / 44.1 kHz 168 kbps）
+# - 仅支持 nRF54L15；省略 -DCONFIG_BR_SW_SBC_MAX_BITPOOL=24 时默认三槽 + bitpool=14
+# - 如需叠加调试断言，将 EXTRA_CONF_FILE 改为两文件分号拼接（含 handoff\debug_assert.conf）
+nrfutil sdk-manager toolchain launch --toolchain-bundle-id 4f5b6ad6dd --chdir C:\ncs\classic -- `
+  west build -p always -b nrf54l15dk/nrf54l15/cpuapp `
+  -d zephyr\samples\bluetooth\classic\a2dp_sink_nrf1M_sw_br\build_nrf54l15_3slot `
+  zephyr\samples\bluetooth\classic\a2dp_sink_nrf1M_sw_br -- `
+  -DEXTRA_CONF_FILE=C:\ncs\classic\zephyr\samples\bluetooth\classic\a2dp_sink_nrf1M_sw_br\handoff\exp_3slot.conf `
+  -DCONFIG_BR_SW_SBC_MAX_BITPOOL=24
+nrfutil sdk-manager toolchain launch --toolchain-bundle-id 4f5b6ad6dd --chdir C:\ncs\classic -- `
+  west flash --no-rebuild -d zephyr\samples\bluetooth\classic\a2dp_sink_nrf1M_sw_br\build_nrf54l15_3slot --dev-id <54L15 序列号> --erase-mode ranges
 ```
+
+三槽实验构建上电后，串口会额外打印 `SBC ep: max_bitpool=24 pkt_max=1005 (l2cap_mtu=1017)` 与 `br_ctrl: 54L feat0=0x1d exp_3slot=1` 供核验；`EXTRA_CONF_FILE` 建议使用绝对路径以避免 sysbuild 相对路径歧义。
 
 两块板的日志均在 VCOM0（115200 baud；54L15 因 overlay 将 `zephyr,console` 重定向至 `uart30` 而输出到 VCOM0）。烧录务必同时显式指定 `--dev-id` 与 `--erase-mode ranges`，不要整片擦除或无故执行 `--recover`。
 
