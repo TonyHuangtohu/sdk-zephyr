@@ -124,6 +124,18 @@ nrfutil sdk-manager toolchain launch --toolchain-bundle-id 4f5b6ad6dd --chdir C:
 
 三槽实验构建上电后，串口会额外打印 `SBC ep: max_bitpool=24 pkt_max=1005 (l2cap_mtu=1017)` 与 `br_ctrl: 54L feat0=0x1d exp_3slot=1` 供核验；`EXTRA_CONF_FILE` 建议使用绝对路径以避免 sysbuild 相对路径歧义。
 
+**nRF54L15 三槽 `CONFIG_BR_SW_SBC_MAX_BITPOOL` 选档与探索说明**（合法编译范围 **`14–53`**，仅在启用 `exp_3slot.conf` 时开放；非实验构建与 nRF52840 锁定 `14`；下表按 joint stereo / 8 subbands / 16 blocks 计算）：
+
+| `bitpool` | SBC 帧长 | Windows 48 kHz 净码率（DM3 理论上限 387 kbps） | iPhone 44.1 kHz 净码率（DH3 理论上限 586 kbps） | 验证状态与建议 |
+|---:|---:|---:|---:|---|
+| `14`（默认） | `41 B` | `~123 kbps` | `~113 kbps` | **已实测**：三槽同码率 A/B 基准，显著改善 iPhone 共存断续 |
+| `16`（低档） | `45 B` | `~135 kbps` | `~124 kbps` | **已实测**：三槽起步档（摸底通过） |
+| **`24`（中档，推荐）** | **`61 B`** | **`~183 kbps`** | **`~168 kbps`** | **已实测稳定档**：超过 1-slot DH1 理论上限，双源均通过 ≥10 分钟长播（Windows 近距 11.5 min 全 0 错，iPhone 共存 10.6 min `lost=0`） |
+| `32`（高档） | `77 B` | `~231 kbps` | `~212 kbps` | **已实测压力档**：Windows 仅发 DM3 时余量偏紧（摸底出现轻度丢包），iPhone DH3 仅轻微欠载 |
+| `33–53`（自行探索） | `79–119 B` | `237–357 kbps` | `218–328 kbps` | **尚未实测**：Windows DM3 扣去协议头与重传后极易拥塞；仅在 **iPhone（走 DH3）单连、近距低干扰** 场景下有上探空间 |
+
+自行上探更高 `bitpool` 时不会触发缓冲溢出：`PKT_MAX = 1005 B` 严格按 `BT_L2CAP_RX_MTU - 12` 派生，对端会自动减少单包内的 SBC 帧数以适应 MTU（如 `bitpool=53` 时每包 ≤8 帧 = `953 B`），异常超长也会被 `oversize` 安全拦截。探索时直接观察串口的 `SBC: bp ...`（确认对端实际使用的 bitpool）、`lost`、`underruns`、`oversize`、`paybad` 与 `min_slack` 即可判断所在环境的稳定上限。
+
 两块板的日志均在 VCOM0（115200 baud；54L15 因 overlay 将 `zephyr,console` 重定向至 `uart30` 而输出到 VCOM0）。烧录务必同时显式指定 `--dev-id` 与 `--erase-mode ranges`，不要整片擦除或无故执行 `--recover`。
 
 ### 测试方法
